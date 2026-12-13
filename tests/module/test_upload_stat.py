@@ -1,6 +1,7 @@
 """Tests for the in-memory cloud upload progress store."""
 
 import unittest
+from unittest import mock
 
 from module import upload_stat
 
@@ -46,14 +47,16 @@ class UploadStatTestCase(unittest.TestCase):
         self.assertEqual(upload_stat.rows()[0]["progress"], 60.0)
 
     def test_remove_and_snapshot(self):
-        upload_stat.update(-100123, 42, percentage="10%")
-        upload_stat.update(-100123, 43, percentage="20%")
+        # Two consecutive clock reads can be identical on Windows.
+        with mock.patch("module.upload_stat.time.time", side_effect=[1.0, 2.0]):
+            upload_stat.update(-100123, 42, percentage="10%")
+            upload_stat.update(-100123, 43, percentage="20%")
         snapshot = upload_stat.snapshot()
         self.assertEqual(len(snapshot["-100123"]), 2)
 
         # The snapshot is a copy: mutating it must not touch the store.
         snapshot["-100123"][42]["progress"] = 99
-        self.assertEqual(upload_stat.rows()[0]["progress"], 20.0)
+        self.assertEqual([row["progress"] for row in upload_stat.rows()], [20.0, 10.0])
 
         upload_stat.remove(-100123, 42)
         upload_stat.remove(-100123, 43)

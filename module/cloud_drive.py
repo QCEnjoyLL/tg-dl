@@ -1,13 +1,13 @@
 """provide upload cloud drive"""
 
 import asyncio
-import functools
 import hashlib
 import importlib
 import inspect
 import json
 import os
 import re
+import tempfile
 import time
 import weakref
 from asyncio import subprocess
@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from loguru import logger
 
 from utils import platform
+from utils.format import format_byte
 
 #: Upload results. ``UPLOAD_NEW`` means bytes were actually transferred,
 #: ``UPLOAD_EXISTS`` means the remote already held an identical file and rclone
@@ -33,6 +34,9 @@ _REMOTE_TIME_RE = re.compile(
 #: A remote object older than this, discovered right after an "upload", means
 #: the storage deduplicated the content and kept the original object.
 _STALE_REMOTE_SECONDS = 6 * 3600
+
+# Reset only on actual file progress, never on a repeated stats line.
+_RCLONE_IDLE_SECONDS = 300
 
 
 # pylint: disable = R0902
@@ -97,7 +101,10 @@ class CloudDrive:
 
     @staticmethod
     def rclone_copyto_args(
-        rclone_path: str, file_path: str, remote_file_path: str
+        rclone_path: str,
+        file_path: str,
+        remote_file_path: str,
+        size: Optional[int] = None,
     ) -> list:
         """Build rclone copyto argv.
 
@@ -105,17 +112,80 @@ class CloudDrive:
         interpolate channel titles or Telegram file names into a shell command:
         ``$()``, backticks and ``%VAR%`` are expanded even inside double quotes.
         """
-        return [
+        args = [
             str(rclone_path),
             "copyto",
             str(file_path),
             str(remote_file_path),
             "--no-traverse",
-            "--progress",
+            "--use-json-log",
+            "--stats",
+            "1s",
+            "--retries",
+            "1",
+            "--low-level-retries",
+            "2",
             # -v is what makes rclone print the per-file verdict
             # ("Copied (new)" / "Unchanged skipping") we parse below.
             "-v",
         ]
+        if size:
+            # One copyto handles a single file. Bound repeated reads even when
+            # a backend retries internally without returning an error.
+            args.extend(["--max-transfer", f"{2 * size}B"])
+        return args
+
+    @staticmethod
+    async def _copy_events(stream, size: Optional[int]):
+        """Read one copyto's log, ignoring aggregate bytes from earlier attempts."""
+        lines = stream.__aiter__()
+        high_water = 0
+        deadline = time.monotonic() + _RCLONE_IDLE_SECONDS
+        while True:
+            try:
+                line = await asyncio.wait_for(
+                    lines.__anext__(), deadline - time.monotonic()
+                )
+            except StopAsyncIteration:
+                return
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                # Errors during rclone startup can still be plain text.
+                yield line.decode(errors="replace").strip(), None
+                continue
+            if not isinstance(event, dict):
+                continue
+            stats = event.get("stats")
+            if not stats:
+                yield str(event.get("msg") or ""), None
+                continue
+            active = stats.get("transferring")
+            if not active:
+                continue
+            item = active[0]
+            total = size or item.get("size") or 0
+            if total <= 0:
+                continue
+            done = min(total, max(0, item.get("bytes") or 0))
+            if done > high_water:
+                high_water = done
+                deadline = time.monotonic() + _RCLONE_IDLE_SECONDS
+            speed = item.get("speedAvg") or item.get("speed") or 0
+            # Bytes read from disk do not imply the backend accepted the file.
+            eta = ""
+            if done == total:
+                eta = "等待确认"
+            elif speed > 0:
+                eta = str(timedelta(seconds=max(1, round((total - done) / speed))))
+            progress = (
+                format_byte(done),
+                format_byte(total),
+                str(min(99, round(done * 100 / total))),
+                format_byte(max(0, speed)) + "/s" if done < total else "",
+                eta,
+            )
+            yield "", progress
 
     @staticmethod
     def remote_dir_for(
@@ -203,14 +273,14 @@ class CloudDrive:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
-            output, _ = await proc.communicate()
+            output, _ = await asyncio.wait_for(proc.communicate(), _RCLONE_IDLE_SECONDS)
             if proc.returncode != 0:
                 logger.warning(
                     f"rclone mkdir failed, exit code {proc.returncode}: {remote_dir}\n"
                     f"{output.decode(errors='replace')[-400:]}"
                 )
                 return False
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, asyncio.TimeoutError):
             await CloudDrive._terminate_process(proc)
             raise
         except Exception as e:
@@ -225,18 +295,34 @@ class CloudDrive:
             drive_config.aligo.create_folder(name=remote_dir, check_name_mode="refuse")
 
     @staticmethod
-    def zip_file(local_file_path: str) -> str:
-        """
-        Zip local file
-        """
+    def zip_file(local_file_path: str) -> tuple[tempfile.TemporaryDirectory, str]:
+        """Build a private archive on the download volume. The caller owns its directory."""
+        name = os.path.basename(local_file_path)
+        # A sibling <stem>.zip might be the source itself or another download.
+        # Keep the extension in the remote name too, so clip.mp4 and clip.zip
+        # cannot overwrite each other when both are uploaded.
+        directory = tempfile.TemporaryDirectory(
+            prefix=".tg-dl-",
+            dir=os.path.dirname(os.path.abspath(local_file_path)),
+        )
+        try:
+            path = os.path.join(directory.name, name + ".zip")
+            with ZipFile(path, "x") as archive:
+                archive.write(local_file_path, arcname=name)
+            return directory, path
+        except Exception:
+            CloudDrive._cleanup_zip(directory)
+            raise
 
-        file_path_without_extension = os.path.splitext(local_file_path)[0]
-        zip_file_name = file_path_without_extension + ".zip"
-
-        with ZipFile(zip_file_name, "w") as zip_writer:
-            zip_writer.write(local_file_path)
-
-        return zip_file_name
+    @staticmethod
+    def _cleanup_zip(directory: Optional[tempfile.TemporaryDirectory]) -> None:
+        if directory is not None:
+            try:
+                directory.cleanup()
+            except OSError as error:
+                logger.warning(
+                    f"remove temporary zip directory {directory.name} failed: {error}"
+                )
 
     @staticmethod
     def rclone_stat_args(rclone_path: str, remote_file_path: str) -> list:
@@ -263,7 +349,7 @@ class CloudDrive:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            stdout, _ = await proc.communicate()
+            stdout, _ = await asyncio.wait_for(proc.communicate(), _RCLONE_IDLE_SECONDS)
             if proc.returncode != 0:
                 return None
             payload = json.loads(stdout.decode(errors="replace") or "{}")
@@ -271,7 +357,7 @@ class CloudDrive:
                 return payload
             if isinstance(payload, list) and payload:
                 return payload[0]
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, asyncio.TimeoutError):
             await CloudDrive._terminate_process(proc)
             raise
         except Exception as e:  # pylint: disable = W0703
@@ -353,7 +439,7 @@ class CloudDrive:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            stdout, _ = await proc.communicate()
+            stdout, _ = await asyncio.wait_for(proc.communicate(), _RCLONE_IDLE_SECONDS)
             if proc.returncode != 0:
                 return None
             text = stdout.decode(errors="replace").strip()
@@ -362,7 +448,7 @@ class CloudDrive:
             # "<hash>  <path>" per line; the first token is the digest.
             first_line = text.splitlines()[0].split()
             return first_line[0].lower() if first_line else None
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, asyncio.TimeoutError):
             await CloudDrive._terminate_process(proc)
             raise
         except Exception as e:  # pylint: disable = W0703
@@ -456,7 +542,7 @@ class CloudDrive:
             ``UPLOAD_EXISTS`` instead of pretending a new file was written.
         """
         upload_state: Optional[str] = None
-        zip_file_path: str = ""
+        zip_dir = None
         copied_new = False
         skipped_existing = False
         verdict = ""
@@ -474,10 +560,9 @@ class CloudDrive:
 
             file_path = local_file_path
             if drive_config.before_upload_file_zip:
-                zip_file_path = await asyncio.to_thread(
+                zip_dir, file_path = await asyncio.to_thread(
                     CloudDrive.zip_file, local_file_path
                 )
-                file_path = zip_file_path
 
             try:
                 local_size = os.path.getsize(file_path)
@@ -526,7 +611,7 @@ class CloudDrive:
             upload_started = time.time()
             proc = await asyncio.create_subprocess_exec(
                 *CloudDrive.rclone_copyto_args(
-                    drive_config.rclone_path, file_path, remote_file_path
+                    drive_config.rclone_path, file_path, remote_file_path, local_size
                 ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -534,9 +619,16 @@ class CloudDrive:
 
             tail: list = []
             if proc.stdout:
-                async for output in proc.stdout:
-                    s = output.decode(errors="replace")
-                    tail.append(s)
+                async for s, progress in CloudDrive._copy_events(
+                    proc.stdout, local_size
+                ):
+                    if progress:
+                        if progress_callback:
+                            result = progress_callback(*progress, *progress_args)
+                            if inspect.isawaitable(result):
+                                await result
+                        continue
+                    tail.append(s + "\n")
                     if len(tail) > 100:
                         tail.pop(0)
                     lower = s.lower()
@@ -549,23 +641,8 @@ class CloudDrive:
                     elif "unchanged skipping" in lower:
                         skipped_existing = True
                         verdict = s.strip()
-                    transferred_match = re.search(
-                        r"Transferred: (.*?) / (.*?), (.*?)%, (.*?/s)?, ETA (.*?)$", s
-                    )
-                    if transferred_match and progress_callback:
-                        func = functools.partial(
-                            progress_callback,
-                            transferred_match.group(1),
-                            transferred_match.group(2),
-                            transferred_match.group(3),
-                            transferred_match.group(4),
-                            transferred_match.group(5),
-                            *progress_args,
-                        )
-                        if inspect.iscoroutinefunction(progress_callback):
-                            await func()
 
-            retcode = await proc.wait()
+            retcode = await asyncio.wait_for(proc.wait(), timeout=_RCLONE_IDLE_SECONDS)
 
             if retcode == 0:
                 if skipped_existing and not copied_new:
@@ -617,17 +694,18 @@ class CloudDrive:
         except asyncio.CancelledError:
             await CloudDrive._terminate_process(proc)
             raise
+        except asyncio.TimeoutError:
+            await CloudDrive._terminate_process(proc)
+            logger.error(
+                f"rclone 上传连续 {_RCLONE_IDLE_SECONDS} 秒无进展，已中止并保留本地文件：{local_file_path}"
+            )
+            return None
         except Exception as e:
+            await CloudDrive._terminate_process(proc)
             logger.error(f"{e.__class__} {e}")
             return None
         finally:
-            # The zip is only a temporary transport artifact; never leave it in
-            # downloads/, even when the upload failed.
-            if zip_file_path and os.path.exists(zip_file_path):
-                try:
-                    os.remove(zip_file_path)
-                except OSError as zip_err:
-                    logger.warning(f"remove zip {zip_file_path} failed: {zip_err}")
+            CloudDrive._cleanup_zip(zip_dir)
 
         return upload_state
 
@@ -640,7 +718,7 @@ class CloudDrive:
             logger.warning("please config aligo! see README.md")
             return None
 
-        zip_file_path: str = ""
+        zip_dir = None
         try:
             remote_dir = CloudDrive.remote_dir_for(
                 drive_config, save_path, local_file_path
@@ -657,15 +735,12 @@ class CloudDrive:
                 logger.warning(f"aligo remote folder not found: {remote_dir}")
                 return None
 
-            file_paths = []
+            file_path = local_file_path
             if drive_config.before_upload_file_zip:
-                zip_file_path = CloudDrive.zip_file(local_file_path)
-                file_paths.append(zip_file_path)
-            else:
-                file_paths.append(local_file_path)
+                zip_dir, file_path = CloudDrive.zip_file(local_file_path)
 
             res = drive_config.aligo.upload_files(
-                file_paths=file_paths,
+                file_paths=[file_path],
                 parent_file_id=parent_file_id,
                 check_name_mode="refuse",
             )
@@ -681,13 +756,7 @@ class CloudDrive:
             logger.error(f"{e.__class__} {e}")
             return None
         finally:
-            # Same as the rclone path: the zip is only a transport artifact and
-            # must not pile up in downloads/ when the upload fails.
-            if zip_file_path and os.path.exists(zip_file_path):
-                try:
-                    os.remove(zip_file_path)
-                except OSError as zip_err:
-                    logger.warning(f"remove zip {zip_file_path} failed: {zip_err}")
+            CloudDrive._cleanup_zip(zip_dir)
 
         return None
 

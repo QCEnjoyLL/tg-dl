@@ -3,7 +3,7 @@
 > 基于 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) 的修复分支。
 > 保留原项目的全部功能（Telegram bot 指令、Web UI、rclone 上传、受保护内容下载），并持续修复实际使用中的问题。
 
-当前版本：**v2.17.0**（版本号规则：MAJOR 表示破坏性改动或核心重写，MINOR 表示新增功能，PATCH 表示修复/打磨）
+当前版本：**v2.17.1**（版本号规则：MAJOR 表示破坏性改动或核心重写，MINOR 表示新增功能，PATCH 表示修复/打磨）
 
 [![Docker](https://github.com/QCEnjoyLL/tg-dl/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/QCEnjoyLL/tg-dl/actions/workflows/docker-publish.yml)
 [![Release](https://img.shields.io/github/v/release/QCEnjoyLL/tg-dl?label=release&color=blue)](https://github.com/QCEnjoyLL/tg-dl/releases/latest)
@@ -146,15 +146,21 @@ upload_drive:
   remote_dir: "115:Telegram"      # rclone remote 名
   rclone_path: /app/rclone/rclone # Docker 镜像内已内置
   after_upload_file_delete: true  # 写 false 就保留本地文件（修复：此前显式 false 会被忽略）
-  before_upload_file_zip: false   # 建议关闭，避免额外汇总文件
+  before_upload_file_zip: false   # 开启后按「完整原文件名.zip」上传
   hash_check: true                # 云端同名同大小时再比一次 MD5（默认开）
 ```
+
+开启上传前压缩时，每个任务在下载目录下使用独立的临时目录。云端文件名保留原扩展名，例如 `clip.mp4` 和 `clip.zip` 分别上传为 `clip.mp4.zip` 和 `clip.zip.zip`。旧版上传的 `clip.zip` 不会自动重命名，首次重传可能多占一份空间。
 
 > 上传成功后删除本地是**已修复**的逻辑；如果 rclone 返回非 0，文件会被保留并在日志中记录退出码，方便重试。
 > 成功分两种：`upload new file ... success` 表示真正传了新文件，`remote already has ..., upload skipped` 表示云端已有相同文件、跳过了传输（同样算成功，且不会改动云端文件日期）。
 >
 > `hash_check` 默认开启：远端同名同大小时会先比较 MD5，内容不同就重新上传，避免「只比大小」把不同的文件当成已上传后删掉本地。
 > 后端不支持哈希（部分网盘没有 MD5）时会告警并退回只比大小；确定不需要可设 `hash_check: false`。
+
+自动上传和手动补传都按当前文件的实际大小显示进度。rclone 读完文件后，上传页显示 99% 和「等待确认」，成功退出后才更新完成记录。重传流量不会计入文件大小。
+
+每次补传只执行一轮 rclone 复制，底层重试参数设为 2，非空文件的传输上限为文件大小的两倍。连续 5 分钟没有新的单文件进度时会中止本次上传，保留本地文件。正常推进的慢速上传没有总时长限制。若反复失败，请在 `log/tdl.log` 中查看对应文件的 rclone 报错。
 
 ### 下载与上传解耦、磁盘空间保护
 
@@ -350,19 +356,19 @@ systemctl stop tg-dl         # 服务里配置 KillSignal=SIGINT
 - 推送到 `master` / `main`、推送 `v*` tag、或在 Actions 页面手动触发时构建
 - 推送前先运行 `compileall` 语法检查和完整 `Tests` 测试套件，通过后才构建并推送到 **GHCR**：`ghcr.io/qcenjoyll/tg-dl`
 - 版本号只有一处来源：`utils/__init__.py` 的 `__version__`。镜像标签、git tag、GitHub Release 全部由它校验并生成，不会互相对不上
-- 标签规则：普通分支推送只更新 `latest`、分支名、`sha-xxxxxxx`；仅当推送 `v*` tag（如 `v2.17.0`）时才发布版本标签 `2.17.0`、`2.17`
+- 推送普通分支时更新 `latest`、分支名和 `sha-xxxxxxx`。推送版本标签（如 `v2.17.1`）时发布 `2.17.1` 和 `2.17` 镜像。
 - 镜像内注入 `org.opencontainers.image.version` / `.revision`，并在 tag 构建推送后通过 `docker inspect` 校验标签一致
-- tag 构建且镜像推送成功后自动创建 **GitHub Release**：标题 `v2.17.0`，正文取自 `CHANGELOG.md` 同名章节 + 拉取命令；已存在的 Release 会直接失败（版本号不可变，不会静默覆盖）
+- 版本镜像推送成功后自动创建同名 **GitHub Release**，正文包含 `CHANGELOG.md` 对应章节和镜像拉取命令。如果该版本已发布，工作流会报错并保留原 Release。
 - Pull Request 只构建不推送，也不会创建 Release
 
 ### 发布新版本
 
-1. 改 `utils/__init__.py` 里的 `__version__`（如 `2.17.1`）
-2. 在 `CHANGELOG.md` 顶部加 `## v2.17.1` 章节（Release 正文就是这段内容，工作流会先校验章节存在）
-3. 提交、打 tag 并把提交和 tag 一起推送到远端：
+1. 更新 `utils/__init__.py` 里的 `__version__`（如 `2.17.2`）。
+2. 在 `CHANGELOG.md` 顶部添加 `## v2.17.2` 章节，同步更新 README 顶部版本号和折叠区内的版本记录。
+3. 提交后打标签，将分支和标签一起推送到远端。
    ```bash
-   git tag v2.17.1
-   git push origin master v2.17.1
+   git tag v2.17.2
+   git push origin master v2.17.2
    ```
 
 > `v*` tag 必须与 `utils/__init__.py` 中的 `__version__` 完全一致，且同名 Release 不能已存在，否则工作流会直接失败——避免发布说明、镜像标签与实际运行代码对不上。
@@ -561,7 +567,19 @@ v2.13.0 起存在 `sessions/history.db`（SQLite，可用环境变量 `TDL_HISTO
 >
 > Docker / compose 用户不受影响（配置本来就是挂载进容器的，从未进过镜像）。
 
-逐条历史记录见 [CHANGELOG.md](CHANGELOG.md)；当前版本见顶部的 Release 徽章。
+[最新发布](https://github.com/QCEnjoyLL/tg-dl/releases/latest) · [完整更新日志](CHANGELOG.md)
+
+<details>
+<summary><b>查看各版本更新记录</b></summary>
+
+<details>
+<summary><b>v2.17.1</b> — 修复上传大小异常、重试卡住和压缩覆盖原文件</summary>
+
+- 按单文件实际大小显示上传进度，等待网盘确认时显示 99%。限制重试流量，无进展超时后保留本地文件。
+- 上传前压缩使用独立临时目录，云端保留完整文件名，例如 `clip.mp4.zip`。
+- 修复手动重试下载后任务计数失准的问题。
+
+</details>
 
 <details>
 <summary><b>v2.17.0</b> — 新增 upload_concurrency 后台上传并发上限</summary>
@@ -955,6 +973,7 @@ v2.13.0 起存在 `sessions/history.db`（SQLite，可用环境变量 `TDL_HISTO
 
 </details>
 
+</details>
 
 ---
 

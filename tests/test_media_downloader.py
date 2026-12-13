@@ -26,7 +26,7 @@ from media_downloader import (
     main,
     save_msg_to_file,
 )
-from module.app import Application, DownloadStatus, TaskNode
+from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
 from module.pyrogram_extension import reset_download_cache
 from module.pyrogram_guard import DownloadIncomplete
@@ -1235,6 +1235,30 @@ class RetryFailedMessagesTestCase(unittest.IsolatedAsyncioTestCase):
         client = mock.Mock()
         client.get_messages = mock.AsyncMock(return_value=[message])
         return client
+
+    async def test_retry_after_scan_counts_towards_one_shot_completion(self):
+        import media_downloader as md
+
+        chat = ChatDownloadConfig()
+        chat.node = TaskNode(-100)
+        chat.need_check = True
+        chat.total_task = chat.node.total_task = chat.finish_task = 1
+        message = MockMessage(id=5, chat_id=-100)
+        with (
+            mock.patch.object(md, "_retry_client", self._client(message)),
+            mock.patch.object(md, "get_failed_downloads", return_value={-100: {5: {}}}),
+            mock.patch.object(md, "mark_download_retried"),
+            mock.patch.object(md, "queue", asyncio.Queue()),
+            mock.patch.object(md.app, "chat_download_config", {-100: chat}),
+            mock.patch.object(md.app, "bot_token", ""),
+            mock.patch.object(md.app, "restart_program", False),
+        ):
+            self.assertEqual(await md.retry_failed_messages(-100, 5), (1, []))
+            self.assertEqual(chat.total_task, 2)
+            queued, node = md.queue.get_nowait()
+            md.app.set_download_id(node, queued.id, DownloadStatus.FailedDownload)
+            self.assertEqual(chat.finish_task, chat.total_task)
+            await asyncio.wait_for(md.run_until_all_task_finish(), timeout=1)
 
     async def test_retry_with_text_chat_id_and_temporary_node(self):
         import media_downloader as md

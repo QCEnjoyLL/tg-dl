@@ -54,7 +54,7 @@ from module.pyrogram_guard import (
     install_get_file_guard,
 )
 from module.web import init_web, set_retry_handler, set_upload_handler
-from utils.format import truncate_filename, validate_title
+from utils.format import format_byte, truncate_filename, validate_title
 from utils.log import LogFilter
 from utils.meta import print_meta
 from utils.meta_data import MetaData
@@ -580,7 +580,12 @@ async def download_task(
             # Claim the upload slot at submission time: a job waiting behind
             # ``upload_concurrency`` must already look "上传中" to the Web UI, or
             # its re-upload button would queue the same file a second time.
-            if upload_stat.try_start(node.chat_id, message.id, file_name=ui_file_name):
+            if upload_stat.try_start(
+                node.chat_id,
+                message.id,
+                file_name=ui_file_name,
+                total=format_byte(file_size),
+            ):
                 pending_upload = (
                     node,
                     message.id,
@@ -1122,6 +1127,10 @@ async def retry_failed_messages(
                     )
                     continue
                 if await add_download_task(message, node):
+                    # The history scan snapshots this count only once. A later
+                    # retry also increments finish_task when the worker finishes.
+                    if chat_config is not None:
+                        chat_config.total_task = node.total_task
                     retried += 1
                     mark_download_retried(cid, message.id)
                 else:
@@ -1146,14 +1155,18 @@ async def reupload_file(chat_id, message_id: int) -> Tuple[bool, str]:
         return False, "找不到这条完成记录"
 
     file_path = str(record.get("file_name") or "")
-    if not file_path or not os.path.exists(file_path):
+    try:
+        file_size = os.path.getsize(file_path)
+    except OSError:
         return False, "本地文件不存在，可能已被删除或移动"
 
     ui_file_name = file_path
     if app.hide_file_name:
         ui_file_name = f"****{os.path.splitext(file_path)[-1]}"
 
-    if not upload_stat.try_start(chat_id, message_id, file_name=ui_file_name):
+    if not upload_stat.try_start(
+        chat_id, message_id, file_name=ui_file_name, total=format_byte(file_size)
+    ):
         return False, "该文件正在上传中，请稍候"
 
     async def on_progress(transferred, total, percentage, speed, eta):

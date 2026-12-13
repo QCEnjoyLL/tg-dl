@@ -62,7 +62,7 @@ def update(
         _uploading.setdefault(_chat_key(chat_id), {})[int(message_id)] = row
 
 
-def try_start(chat_id, message_id: int, file_name: str = "") -> bool:
+def try_start(chat_id, message_id: int, file_name: str = "", total: str = "") -> bool:
     """Claim the upload slot for ``(chat_id, message_id)`` if not already active."""
     key = _chat_key(chat_id)
     msg_id = int(message_id)
@@ -75,7 +75,7 @@ def try_start(chat_id, message_id: int, file_name: str = "") -> bool:
             "id": msg_id,
             "file_name": str(file_name or ""),
             "transferred": "",
-            "total": "",
+            "total": total,
             "percentage": 0.0,
             "progress": 0.0,
             "speed": "",

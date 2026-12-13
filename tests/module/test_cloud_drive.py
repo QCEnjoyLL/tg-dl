@@ -1,11 +1,14 @@
 """Regression tests for rclone command construction and upload verdicts."""
 
 import asyncio
+import json
 import os
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
+from zipfile import ZipFile
 
 from module.cloud_drive import (
     UPLOAD_EXISTS,
@@ -115,6 +118,62 @@ class RcloneArgumentsTestCase(unittest.TestCase):
 
 
 class RcloneUploadTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_uses_the_current_file_not_cumulative_transfer_totals(self):
+        size = round(97.51 * 1024**2)
+        accumulated = round(1.714 * 1024**3)
+
+        def stats(done):
+            return json.dumps(
+                {
+                    "stats": {
+                        "bytes": accumulated,
+                        "totalBytes": accumulated,
+                        "transferring": [
+                            {"bytes": done, "size": size, "speedAvg": 249246}
+                        ],
+                    }
+                }
+            ).encode()
+
+        proc = FakeProcess(
+            returncode=1,
+            lines=[
+                stats(size // 2),
+                stats(size),
+                stats(size * 2),
+                stats(size // 4),
+                b'{"stats":{"bytes":1840398000,"transfers":0}}',
+                b'{"level":"error","msg":"upload failed"}',
+            ],
+        )
+        progress = mock.AsyncMock()
+        with (
+            tempfile.TemporaryDirectory() as root,
+            mock.patch.object(CloudDrive, "rclone_mkdir", return_value=True),
+            mock.patch.object(CloudDrive, "rclone_remote_stat", return_value=None),
+            mock.patch(
+                "module.cloud_drive.asyncio.create_subprocess_exec", return_value=proc
+            ) as execute,
+        ):
+            src = Path(root) / "1040.mp4"
+            src.write_bytes(b"keep me")
+            with mock.patch("module.cloud_drive.os.path.getsize", return_value=size):
+                result = await CloudDrive.rclone_upload_file(
+                    make_config(after_upload_file_delete=True), root, str(src), progress
+                )
+            self.assertIsNone(result)
+            self.assertEqual(src.read_bytes(), b"keep me")
+            args = execute.await_args.args
+            self.assertIn("--use-json-log", args)
+            self.assertEqual(args[args.index("--max-transfer") + 1], f"{size * 2}B")
+            self.assertEqual(args[args.index("--retries") + 1], "1")
+            self.assertEqual(args[args.index("--low-level-retries") + 1], "2")
+        rows = [call.args for call in progress.await_args_list]
+        self.assertEqual({row[1] for row in rows}, {"97.51MB"})
+        self.assertEqual([row[2] for row in rows], ["50", "99", "99", "25"])
+        self.assertEqual(rows[1][-1], "等待确认")
+        self.assertEqual(rows[2][0], "97.51MB")
+
     async def upload(self, process):
         with (
             mock.patch.object(
@@ -385,12 +444,57 @@ class _CancellableProcess:
 
 
 class RcloneCancellationTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_manual_upload_terminates_and_releases_the_slot(self):
+        import media_downloader as md
+        from module import upload_stat
+
+        proc = _CancellableProcess(asyncio.Event())
+        config = make_config(after_upload_file_delete=True)
+        with (
+            tempfile.TemporaryDirectory() as root,
+            mock.patch.object(md.app, "cloud_drive_config", config),
+            mock.patch.object(md.app, "save_path", root),
+            mock.patch.object(
+                md,
+                "get_completed_download",
+                return_value={"file_name": os.path.join(root, "1040.mp4")},
+            ),
+            mock.patch.object(md, "update_completed_upload_state") as update,
+            mock.patch.object(CloudDrive, "rclone_mkdir", return_value=True),
+            mock.patch.object(CloudDrive, "rclone_remote_stat", return_value=None),
+            mock.patch(
+                "module.cloud_drive.asyncio.create_subprocess_exec", return_value=proc
+            ),
+            mock.patch("module.cloud_drive._RCLONE_IDLE_SECONDS", 0.05),
+        ):
+            src = Path(root) / "1040.mp4"
+            src.write_bytes(b"keep me")
+            ok, _ = await asyncio.wait_for(md.reupload_file(-100, 1040), timeout=2)
+            self.assertFalse(ok)
+            self.assertTrue(proc.terminated)
+            self.assertEqual(src.read_bytes(), b"keep me")
+            self.assertFalse(upload_stat.is_uploading(-100, 1040))
+            update.assert_not_called()
+
+    async def test_repeated_full_progress_cannot_extend_idle_deadline(self):
+        line = b'{"stats":{"transferring":[{"bytes":100,"size":100}]}}'
+
+        async def repeated():
+            while True:
+                await asyncio.sleep(0.005)
+                yield line
+
+        with mock.patch("module.cloud_drive._RCLONE_IDLE_SECONDS", 0.05):
+            events = CloudDrive._copy_events(repeated(), 100)
+            with self.assertRaises(asyncio.TimeoutError):
+                for _ in range(50):
+                    await events.__anext__()
+
     async def test_cancelling_upload_terminates_rclone_and_cleans_zip(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             src = os.path.join(tmp_dir, "video.mp4")
             with open(src, "wb") as f:
                 f.write(b"payload")
-            zip_path = os.path.join(tmp_dir, "video.zip")
             started = asyncio.Event()
             proc = _CancellableProcess(started)
             config = make_config(before_upload_file_zip=True)
@@ -418,7 +522,8 @@ class RcloneCancellationTestCase(unittest.IsolatedAsyncioTestCase):
                     await task
 
             self.assertTrue(proc.terminated)
-            self.assertFalse(os.path.exists(zip_path))
+            self.assertEqual(os.listdir(tmp_dir), ["video.mp4"])
+            self.assertEqual(Path(src).read_bytes(), b"payload")
 
     async def test_terminate_process_escalates_to_kill_on_timeout(self):
         proc = _CancellableProcess(asyncio.Event())
@@ -439,6 +544,80 @@ class RcloneCancellationTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class CloudDriveConcurrencyAndAligoTestCase(unittest.IsolatedAsyncioTestCase):
+    def test_partial_zip_is_cleaned_when_writing_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = Path(root) / "original.zip"
+            src.write_bytes(b"original")
+            with mock.patch.object(ZipFile, "write", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    CloudDrive.zip_file(str(src))
+            self.assertEqual(list(Path(root).iterdir()), [src])
+            self.assertEqual(src.read_bytes(), b"original")
+
+    async def test_zip_uploads_preserve_sources_and_distinct_remote_names(self):
+        uploaded = {}
+        pending = asyncio.Event()
+
+        async def copy(_exe, _cmd, path, remote, *args, **kwargs):
+            with ZipFile(path) as archive:
+                uploaded[remote] = {n: archive.read(n) for n in archive.namelist()}
+            if len(uploaded) == 2:
+                pending.set()
+            await asyncio.wait_for(pending.wait(), timeout=2)
+            return FakeProcess()
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            mock.patch.object(CloudDrive, "rclone_mkdir", return_value=True),
+            mock.patch.object(CloudDrive, "rclone_remote_stat", return_value=None),
+            mock.patch("module.cloud_drive.asyncio.create_subprocess_exec", new=copy),
+        ):
+            folder = Path(root) / "chan"
+            folder.mkdir()
+            video, archive = folder / "clip.mp4", folder / "clip.zip"
+            video.write_bytes(b"video")
+            with ZipFile(archive, "w") as original:
+                original.writestr("note.txt", b"original")
+            sources = {p.name: p.read_bytes() for p in (video, archive)}
+            config = make_config(before_upload_file_zip=True)
+            results = await asyncio.gather(
+                *(
+                    CloudDrive.rclone_upload_file(config, root, str(p))
+                    for p in (video, archive)
+                )
+            )
+            self.assertEqual(results, [UPLOAD_NEW, UPLOAD_NEW])
+            self.assertEqual(
+                uploaded,
+                {
+                    f"remote:/chan/{name}.zip": {name: data}
+                    for name, data in sources.items()
+                },
+            )
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in folder.iterdir()}, sources
+            )
+
+    def test_aligo_zip_failure_preserves_source_and_existing_archives(self):
+        config = make_config(
+            upload_adapter="aligo",
+            before_upload_file_zip=True,
+            after_upload_file_delete=True,
+        )
+        config.aligo = mock.Mock()
+        config.aligo.upload_files.return_value = []
+        with tempfile.TemporaryDirectory() as root:
+            src = Path(root) / "clip.mp4"
+            src.write_bytes(b"video")
+            (Path(root) / "clip.zip").write_bytes(b"existing")
+            (Path(root) / "clip.mp4.zip").write_bytes(b"another")
+            before = {p.name: p.read_bytes() for p in Path(root).iterdir()}
+            self.assertIsNone(CloudDrive.aligo_upload_file(config, root, str(src)))
+            config.aligo.upload_files.assert_called_once()
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in Path(root).iterdir()}, before
+            )
+
     async def test_concurrent_uploads_deduplicate_rclone_mkdir(self):
         config = make_config()
         mkdir_calls = 0
@@ -482,8 +661,9 @@ class CloudDriveConcurrencyAndAligoTestCase(unittest.IsolatedAsyncioTestCase):
             os.makedirs(os.path.dirname(src), exist_ok=True)
             with open(src, "wb") as handle:
                 handle.write(b"payload")
-            zip_path = os.path.join(os.path.dirname(src), "clip.zip")
-            config = make_config(before_upload_file_zip=True)
+            config = make_config(
+                before_upload_file_zip=True, after_upload_file_delete=True
+            )
 
             with (
                 mock.patch.object(
@@ -505,7 +685,7 @@ class CloudDriveConcurrencyAndAligoTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, UPLOAD_NEW)
             self.assertEqual(len(zip_threads), 1)
             self.assertNotEqual(zip_threads[0], loop_thread)
-            self.assertFalse(os.path.exists(zip_path))
+            self.assertEqual(os.listdir(os.path.dirname(src)), [])
 
     def test_aligo_upload_returns_none_when_folder_missing(self):
         fake_aligo = mock.MagicMock()
