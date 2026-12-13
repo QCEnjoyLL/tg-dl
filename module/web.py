@@ -88,6 +88,7 @@ _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
 _retry_handler = None
 _upload_handler = None
+_bulk_upload_handler = None
 _application: Optional[Application] = None
 
 
@@ -97,10 +98,11 @@ def set_retry_handler(handler):
     _retry_handler = handler
 
 
-def set_upload_handler(handler):
-    """Register the callback used by /retry_upload to upload one kept file."""
-    global _upload_handler
+def set_upload_handler(handler, bulk_handler=None):
+    """Register the callbacks for single and bulk local uploads."""
+    global _upload_handler, _bulk_upload_handler
     _upload_handler = handler
+    _bulk_upload_handler = bulk_handler
 
 
 class User(UserMixin):
@@ -784,6 +786,22 @@ def retry_failed():
             }
         )
     return jsonify({"code": "1", "retried": retried})
+
+
+@_flask_app.route("/retry_upload_all", methods=["POST"])
+@login_required
+def retry_upload_all():
+    """Queue all local-only downloads matching the completed tab's search."""
+    if _bulk_upload_handler is None:
+        return jsonify({"code": "0", "msg": "上传服务尚未就绪"})
+    try:
+        future = _bulk_upload_handler(request.args.get("q", "").strip())
+        return jsonify(future.result(timeout=10))
+    except futures.TimeoutError:
+        return jsonify({"code": "1", "pending": True})
+    except Exception as error:
+        app_log.error("批量补传提交失败：{}", error)
+        return jsonify({"code": "0", "msg": "提交失败，请查看日志"})
 
 
 @_flask_app.route("/retry_upload", methods=["POST"])

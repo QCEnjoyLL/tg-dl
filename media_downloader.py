@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shutil
+import stat
 import time
 from typing import List, Optional, Tuple, Union
 
@@ -25,6 +26,7 @@ from module.download_stat import (
     get_failed_downloads,
     init_history_db,
     is_task_cancelled,
+    local_upload_candidates,
     mark_download_completed,
     mark_download_failed,
     mark_download_retried,
@@ -474,6 +476,7 @@ async def _run_cloud_upload(
     ui_file_name: str,
     *,
     resume_only=False,
+    release_slot=True,
 ) -> None:
     """Upload one finished file in the background and record the outcome.
 
@@ -505,7 +508,8 @@ async def _run_cloud_upload(
         logger.exception(f"Message[{message_id}] upload failed: {error}")
     finally:
         # The upload row lives while the job is queued, running, or finishing.
-        upload_stat.remove(node.chat_id, message_id)
+        if release_slot:
+            upload_stat.remove(node.chat_id, message_id)
         cloud_dict = getattr(node, "cloud_drive_upload_stat_dict", None)
         if isinstance(cloud_dict, dict):
             cloud_dict.pop(message_id, None)
@@ -1168,6 +1172,85 @@ def resume_openlist_uploads():
                 upload_stat.remove(chat_id, mid)
 
 
+def _local_file_info(path):
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _local_upload_snapshot(q):
+    # Stat calls on a mounted download volume can be slow. Keep them off
+    # the download loop and outside the history database lock.
+    return [
+        (row, _local_file_info(row["file_name"])) for row in local_upload_candidates(q)
+    ]
+
+
+async def _upload_local_record(chat_id, mid, path, display, original):
+    # Do not upload a replacement file or a record cleared while waiting.
+    current = await asyncio.to_thread(_local_file_info, path)
+    record = get_completed_download(chat_id, mid)
+    if (
+        current != original
+        or not record
+        or record["file_name"] != path
+        or record["upload_success"]
+        or record["upload_state"]
+    ):
+        return
+    await _run_cloud_upload(TaskNode(chat_id), mid, path, display, release_slot=False)
+
+
+async def queue_local_uploads(q: str = "") -> dict:
+    """Claim each slot before submitting, including jobs waiting on the limiter."""
+    if not app.cloud_drive_config.enable_upload_file:
+        return {"code": "0", "msg": "请先在设置中启用网盘上传"}
+    rows = await asyncio.to_thread(_local_upload_snapshot, q)
+    queued = active = missing = skipped = 0
+    paths = {
+        row["file_name"]
+        for row, _ in rows
+        if upload_stat.is_uploading(row["chat_key"], row["message_id"])
+    }
+    for row, info in rows:
+        chat_id, mid = normalize_chat_id(row["chat_key"]), row["message_id"]
+        path = row["file_name"]
+        if upload_stat.is_uploading(chat_id, mid):
+            active += 1
+            continue
+        if not info or (row["total_size"] and info[-1] != row["total_size"]):
+            missing += 1
+            continue
+        if path in paths:
+            skipped += 1
+            continue
+        display = f"****{os.path.splitext(path)[-1]}" if app.hide_file_name else path
+        if not upload_stat.try_start(chat_id, mid, display, format_byte(info[-1])):
+            active += 1
+            continue
+        job = (chat_id, mid, path, display, info)
+        if upload_dispatcher.submit(
+            lambda args=job: _upload_local_record(*args),
+            on_done=lambda key=(chat_id, mid): upload_stat.remove(*key),
+        ):
+            paths.add(path)
+            queued += 1
+        else:
+            upload_stat.remove(chat_id, mid)
+            skipped += 1
+    return {
+        "code": "1",
+        "queued": queued,
+        "active": active,
+        "missing": missing,
+        "skipped": skipped,
+    }
+
+
 async def reupload_file(chat_id, message_id: int) -> Tuple[bool, str]:
     """Upload one already-downloaded local file again.
 
@@ -1408,7 +1491,10 @@ def main():
         set_upload_handler(
             lambda chat_id, message_id: asyncio.run_coroutine_threadsafe(
                 reupload_file(chat_id, message_id), app.loop
-            )
+            ),
+            lambda q: asyncio.run_coroutine_threadsafe(
+                queue_local_uploads(q), app.loop
+            ),
         )
 
         # download_all_chat and the workers are cancelled together below; the

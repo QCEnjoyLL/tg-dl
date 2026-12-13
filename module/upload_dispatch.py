@@ -75,7 +75,12 @@ class UploadDispatcher:
             self._semaphores[loop] = entry
         return entry[1]
 
-    def submit(self, factory: Callable[[], Awaitable[None]]) -> bool:
+    def submit(
+        self,
+        factory: Callable[[], Awaitable[None]],
+        *,
+        on_done: Optional[Callable[[], None]] = None,
+    ) -> bool:
         """Start one upload now (or queue it when the cap is reached).
 
         ``factory`` is a zero-argument callable returning the coroutine, so a
@@ -91,6 +96,9 @@ class UploadDispatcher:
         task = loop.create_task(self._run(factory, self._semaphore(loop)))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        if on_done is not None:
+            # The factory never runs if cancellation happens in the queue.
+            task.add_done_callback(lambda _: on_done())
         return True
 
     async def _run(

@@ -41,6 +41,7 @@
     configTab: "form",
     query: "",
     uploadFilter: "all",
+    loadedLocalQuery: null,
     pollingPaused: false,
     downloading: [],
     uploading: [],
@@ -86,6 +87,7 @@
     taskSearch: $("#task-search"),
     taskSearchClear: $("#task-search-clear"),
     uploadFilters: $("#upload-filters"),
+    uploadLocalBtn: $("#upload-local-btn"),
     completedBulkActions: $("#completed-bulk-actions"),
     clearCompletedBtn: $("#clear-completed-btn"),
     failedBulkActions: $("#failed-bulk-actions"),
@@ -839,6 +841,19 @@
         btn.setAttribute("aria-pressed", on ? "true" : "false");
       });
     }
+    if (el.uploadLocalBtn) {
+      const btn = el.uploadLocalBtn;
+      btn.hidden = state.tab !== "downloaded" || state.uploadFilter !== "local";
+      const matches = state.loadedLocalQuery === state.query.trim();
+      const info = pagerState("downloaded");
+      const allActive = info.pages === 1 && state.downloaded.every((row) => row.uploading);
+      btn.disabled = !state.uploadEnabled || !matches || !info.total || allActive;
+      if (!state.uploadEnabled) btn.title = "请先在设置中启用网盘上传";
+      else if (!matches) btn.title = "正在加载筛选结果";
+      else if (!info.total) btn.title = "没有匹配的本地文件";
+      else if (allActive) btn.title = "匹配的文件都在上传中";
+      else btn.title = "上传全部页面中符合当前搜索条件的本地文件，跳过正在上传的任务";
+    }
     if (el.completedBulkActions) {
       el.completedBulkActions.hidden =
         state.tab !== "downloaded" || tabCount("downloaded") === 0;
@@ -1110,6 +1125,7 @@
     }
 
     const seq = ++tabRequestSeq[tab];
+    const localQuery = state.uploadFilter === "local" ? state.query.trim() : null;
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     tabControllers[tab] = controller;
@@ -1120,6 +1136,7 @@
         controller ? { signal: controller.signal } : undefined
       );
       if (seq !== tabRequestSeq[tab]) return;
+      if (tab === "downloaded") state.loadedLocalQuery = localQuery;
       applyPageResponse(tab, payload);
       if (tab === "downloading") renderDownloading();
       else if (tab === "uploading") renderUploading();
@@ -1513,6 +1530,34 @@
         button.dataset.confirm = "0";
         restoreLabel(button);
       }
+    }
+  }
+
+  async function uploadLocalFiles() {
+    const btn = el.uploadLocalBtn;
+    if (btn.hidden || isBusy(btn)) return;
+    setBusy(btn, true);
+    setText(btn.querySelector("span"), "提交中…");
+    try {
+      const q = encodeURIComponent(state.query.trim());
+      const res = await api("/retry_upload_all?q=" + q, { method: "POST" });
+      if (!res || res.code !== "1") throw new Error((res && res.msg) || "提交失败");
+      if (res.pending) {
+        toast("正在提交补传任务，请稍后查看上传列表");
+      } else {
+        const parts = [res.queued ? "已加入上传队列 " + res.queued + " 个" : "没有新增上传任务"];
+        if (res.active) parts.push(res.active + " 个已在上传");
+        if (res.missing) parts.push(res.missing + " 个文件不可用");
+        if (res.skipped) parts.push("另跳过 " + res.skipped + " 个");
+        toast(parts.join("，"), res.queued ? "success" : "info");
+      }
+      lastTabFetch = 0;
+      await Promise.all([refreshActive().catch(notifyError), loadStatus().catch(notifyError)]);
+    } catch (error) {
+      toast("一键上传失败：" + error.message, "error");
+    } finally {
+      setBusy(btn, false);
+      setText(btn.querySelector("span"), "一键上传");
     }
   }
 
@@ -2319,6 +2364,7 @@
       el.emptyAction.addEventListener("click", clearFilters);
     }
 
+    if (el.uploadLocalBtn) el.uploadLocalBtn.addEventListener("click", uploadLocalFiles);
     if (el.retryAllBtn) el.retryAllBtn.addEventListener("click", retryAllFailed);
     if (el.clearFailedBtn) el.clearFailedBtn.addEventListener("click", clearAllFailed);
     if (el.clearCompletedBtn) {

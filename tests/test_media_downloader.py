@@ -1351,6 +1351,129 @@ class RetryFailedMessagesTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reasons, [])
 
 
+class BulkLocalUploadTestCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import media_downloader as md
+        from module import download_stat as db, upload_dispatch, upload_stat
+
+        self.md, self.db, self.stats = md, db, upload_stat
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+        db.init_history_db(None)
+        self.addCleanup(db.close_history_db)
+        upload_stat.clear()
+        self.addCleanup(upload_stat.clear)
+        self.addCleanup(upload_dispatch.set_limit, upload_dispatch.get_limit())
+        upload_dispatch.set_limit(2)
+        self.dispatcher = upload_dispatch.UploadDispatcher()
+        self.upload = mock.AsyncMock(return_value="uploaded")
+        for patch in (
+            mock.patch.object(md, "upload_dispatcher", self.dispatcher),
+            mock.patch.object(
+                md.app, "cloud_drive_config", CloudDriveConfig(enable_upload_file=True)
+            ),
+            mock.patch.object(md.app, "upload_file", self.upload),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def record(self, mid, name, state=None):
+        path = os.path.join(self.root, name)
+        with open(path, "wb") as stream:
+            stream.write(b"content")
+        self.db.mark_download_completed(-123, mid, path, 7, state)
+        return path
+
+    async def test_filtered_upload_across_pages_uses_limiter_and_skips_active(self):
+        for mid in range(31):
+            self.record(mid, f"片段%_{mid}.mp4")
+        self.record(100, "片段%_uploaded.mp4", "uploaded")
+        self.record(101, "片段%_exists.mp4", "exists")
+        self.record(102, "片段-other.mp4")
+        os.remove(self.record(103, "片段%_missing.mp4"))
+        self.stats.try_start("-123", 0)
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            if self.upload.await_count == 2:
+                started.set()
+            await release.wait()
+            return "uploaded"
+
+        self.upload.side_effect = hold
+        result = await self.md.queue_local_uploads("片段%_")
+        self.assertEqual(
+            result, {"code": "1", "queued": 30, "active": 1, "missing": 1, "skipped": 0}
+        )
+        await asyncio.wait_for(started.wait(), timeout=3)
+        again = await self.md.queue_local_uploads("片段%_")
+        self.assertEqual(again["queued"], 0)
+        self.assertEqual(again["active"], 31)
+        self.assertEqual(self.upload.await_count, 2)
+        self.assertFalse((await self.md.reupload_file(-123, 1))[0])
+        release.set()
+        await self.dispatcher.drain()
+        self.assertEqual(self.upload.await_count, 30)
+        self.assertEqual(self.stats.count(), 1)
+        self.assertTrue(self.stats.is_uploading(-123, 0))
+        local = self.db.query_completed_downloads(upload_state="local")
+        self.assertEqual({row["id"] for row in local["rows"]}, {0, 102, 103})
+
+    async def test_missing_or_changed_file_and_duplicate_paths(self):
+        self.record(1, "same.mp4")
+        self.record(2, "same.mp4")
+        changed = self.record(3, "changed.mp4")
+        with open(changed, "ab") as stream:
+            stream.write(b"more")
+        result = await self.md.queue_local_uploads()
+        self.assertEqual(
+            (result["queued"], result["skipped"], result["missing"]), (1, 1, 1)
+        )
+        await self.dispatcher.drain()
+        self.upload.assert_awaited_once()
+
+    async def test_queued_file_replaced_or_history_cleared(self):
+        for clear in (False, True):
+            path = self.record(1, "original.mp4")
+            result = await self.md.queue_local_uploads()
+            self.assertEqual(result["queued"], 1)
+            if clear:
+                self.db.clear_completed_downloads()
+            else:
+                with open(path, "wb") as stream:
+                    stream.write(b"replacement")
+            await self.dispatcher.drain()
+            self.upload.assert_not_awaited()
+            self.assertEqual(self.stats.count(), 0)
+
+    async def test_cancel_before_start_releases_all_bulk_upload_slots(self):
+        for mid in range(4):
+            self.record(mid, f"{mid}.mp4")
+        self.assertEqual((await self.md.queue_local_uploads())["queued"], 4)
+        self.dispatcher.cancel_all()
+        await self.dispatcher.drain()
+        self.assertEqual(self.stats.count(), 0)
+        self.upload.assert_not_awaited()
+
+    async def test_disabled_rejected_and_failed_uploads_stay_retryable(self):
+        path = self.record(1, "kept.mp4")
+        with mock.patch.object(
+            self.md.app.cloud_drive_config, "enable_upload_file", False
+        ):
+            self.assertEqual((await self.md.queue_local_uploads())["code"], "0")
+        with mock.patch.object(self.dispatcher, "submit", return_value=False):
+            self.assertEqual((await self.md.queue_local_uploads())["queued"], 0)
+        self.assertEqual(self.stats.count(), 0)
+        self.upload.return_value = None
+        await self.md.queue_local_uploads()
+        await self.dispatcher.drain()
+        self.assertTrue(os.path.isfile(path))
+        self.assertFalse(self.db.get_completed_download(-123, 1)["upload_success"])
+        self.assertEqual(self.stats.count(), 0)
+
+
 class ReuploadFileTestCase(unittest.IsolatedAsyncioTestCase):
     """Web UI "仅本地" rows can be uploaded again without touching Telegram."""
 

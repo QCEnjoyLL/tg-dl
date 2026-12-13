@@ -364,6 +364,34 @@ class WebApiTestCase(unittest.TestCase):
         # Without an Application the button stays hidden rather than erroring.
         self.assertFalse(payload["upload_enabled"])
 
+    def test_bulk_upload_passes_search_and_ignores_page_and_state(self):
+        future = mock.Mock()
+        future.result.return_value = {"code": "1", "queued": 32, "active": 2}
+        with mock.patch.object(
+            web, "_bulk_upload_handler", return_value=future
+        ) as submit:
+            self.assertEqual(self.client.get("/retry_upload_all").status_code, 405)
+            response = self.client.post(
+                "/retry_upload_all",
+                query_string={
+                    "q": " 片段 + #5 ",
+                    "page": 2,
+                    "upload_state": "uploaded",
+                },
+            )
+        submit.assert_called_once_with("片段 + #5")
+        self.assertEqual(response.get_json(), future.result.return_value)
+
+    def test_bulk_upload_not_ready_and_timeout(self):
+        with mock.patch.object(web, "_bulk_upload_handler", None):
+            self.assertEqual(
+                self.client.post("/retry_upload_all").get_json()["code"], "0"
+            )
+        future = mock.Mock()
+        future.result.side_effect = web.futures.TimeoutError()
+        with mock.patch.object(web, "_bulk_upload_handler", return_value=future):
+            self.assertTrue(self.client.post("/retry_upload_all").get_json()["pending"])
+
     def test_retry_upload_reports_success(self):
         future = mock.Mock()
         future.result.return_value = (True, "uploaded")

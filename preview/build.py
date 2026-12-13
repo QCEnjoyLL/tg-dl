@@ -458,6 +458,19 @@ MOCK_JS = """
       }
       return Promise.resolve(respond(JSON.stringify({ code: '1', retried: retried })));
     }
+    if (u.indexOf('/retry_upload_all') !== -1) {
+      var local = page(data.downloaded, {q: parseQuery(u).q, page_size: data.downloaded.length}, function (row) {
+        return !row.upload_state && !row.upload_success;
+      });
+      var queued = 0;
+      local.rows.forEach(function (row) {
+        if (row.uploading) return;
+        row.upload_state = 'uploaded';
+        row.upload_success = true;
+        queued++;
+      });
+      return Promise.resolve(respond(JSON.stringify({code: '1', queued: queued, active: local.total - queued})));
+    }
     if (u.indexOf('/retry_upload') !== -1) {
       var uploaded = false;
       for (var k = 0; k < data.downloaded.length; k++) {

@@ -3,7 +3,7 @@
 > 基于 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) 的修复分支。
 > 支持 Telegram bot 指令、Web UI、OpenList 原生上传、rclone 上传和受保护内容下载。
 
-当前版本：**v2.18.0**（版本号规则：MAJOR 表示破坏性改动或核心重写，MINOR 表示新增功能，PATCH 表示修复/打磨）
+当前版本：**v2.19.0**（版本号规则：MAJOR 表示破坏性改动或核心重写，MINOR 表示新增功能，PATCH 表示修复/打磨）
 
 [![Docker](https://github.com/QCEnjoyLL/tg-dl/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/QCEnjoyLL/tg-dl/actions/workflows/docker-publish.yml)
 [![Release](https://img.shields.io/github/v/release/QCEnjoyLL/tg-dl?label=release&color=blue)](https://github.com/QCEnjoyLL/tg-dl/releases/latest)
@@ -335,6 +335,7 @@ web_login_secret: "改成你的密码"
 | `/delete_task?chat_id=&message_id=` | POST | 删除任务（下载中会中止该文件） |
 | `/retry_failed?chat_id=&message_id=` | POST | 重试单条，省略 `message_id` 重试该 chat；两者都省略则重试全部失败记录 |
 | `/retry_upload?chat_id=&message_id=` | POST | 重新上传一条「仅本地」的完成记录（不重新下载） |
+| `/retry_upload_all?q=` | POST | 将所有页面中匹配搜索词的「仅本地」记录加入上传队列，省略搜索词时处理全部本地记录 |
 | `/clear_failed?chat_id=&message_id=` | POST | 删除失败记录（省略 `message_id` 清空该 chat，两者都省略清空全部） |
 | `/clear_completed?chat_id=` | POST | 清空已完成记录（不删除本地文件） |
 | `/get_config` | GET | 读取 `config.yaml` 原文（密钥掩码） |
@@ -388,19 +389,19 @@ systemctl stop tg-dl         # 服务里配置 KillSignal=SIGINT
 - 推送到 `master` / `main`、推送 `v*` tag、或在 Actions 页面手动触发时构建
 - 推送前先运行 `compileall` 语法检查和完整 `Tests` 测试套件，通过后才构建并推送到 **GHCR**：`ghcr.io/qcenjoyll/tg-dl`
 - 版本号只有一处来源：`utils/__init__.py` 的 `__version__`。镜像标签、git tag、GitHub Release 全部由它校验并生成，不会互相对不上
-- 推送默认分支时更新 `latest`、分支名和 `sha-xxxxxxx`。推送版本标签（如 `v2.18.0`）时发布 `2.18.0` 和 `2.18` 镜像。
+- 推送默认分支时更新 `latest`、分支名和 `sha-xxxxxxx`。推送版本标签（如 `v2.19.0`）时发布 `2.19.0` 和 `2.19` 镜像。
 - 镜像内注入 `org.opencontainers.image.version` / `.revision`，并在 tag 构建推送后通过 `docker inspect` 校验标签一致
 - 版本镜像推送成功后自动创建同名 **GitHub Release**，正文包含 `CHANGELOG.md` 对应章节和镜像拉取命令。如果该版本已发布，工作流会报错并保留原 Release。
 - Pull Request 只构建不推送，也不会创建 Release
 
 ### 发布新版本
 
-1. 更新 `utils/__init__.py` 里的 `__version__`（如 `2.18.1`）。
-2. 在 `CHANGELOG.md` 顶部添加 `## v2.18.1` 章节，同步更新 README 顶部版本号和折叠区内的版本记录。
+1. 更新 `utils/__init__.py` 里的 `__version__`（如 `2.19.1`）。
+2. 在 `CHANGELOG.md` 顶部添加 `## v2.19.1` 章节，同步更新 README 顶部版本号和折叠区内的版本记录。
 3. 提交后打标签，将分支和标签一起推送到远端。
    ```bash
-   git tag v2.18.1
-   git push origin master v2.18.1
+   git tag v2.19.1
+   git push origin master v2.19.1
    ```
 
 > `v*` tag 必须与 `utils/__init__.py` 中的 `__version__` 完全一致，且同名 Release 不能已存在，否则工作流会直接失败——避免发布说明、镜像标签与实际运行代码对不上。
@@ -549,6 +550,8 @@ v2.8.1 起上传前会先 `rclone lsjson --stat` 检查目标：同名且大小�
 启用上传后，Web UI「已完成」页签里这类记录会出现「上传」按钮，点一下只重传这一个文件（不会重新下载）；
 本地文件已被删除时会提示「本地文件不存在」。上传进度和速度可以在「上传中」页签查看。
 
+批量补传时，选择「已完成 → 仅本地」，点击「一键上传」。有搜索词时只处理匹配的记录，范围包括所有分页。已在上传或排队的任务、不可用文件和本批次重复路径会跳过。提示中的数量表示已加入队列的文件数，实际结果以「已完成」中的状态为准。批量补传沿用 `upload_concurrency` 和上传成功后删除本地文件的设置。
+
 **Q：重启后会不会重复下载？**
 不会。`last_read_message_id` 和 `ids_to_retry` 存在 `data.yaml`，已完成的跳过，失败的重新排队。
 
@@ -603,6 +606,14 @@ v2.13.0 起存在 `sessions/history.db`（SQLite，可用环境变量 `TDL_HISTO
 
 <details>
 <summary><b>查看各版本更新记录</b></summary>
+
+<details>
+<summary><b>v2.19.0</b> — 一键补传「仅本地」文件</summary>
+
+- 在「已完成 → 仅本地」中一键上传全部匹配文件，支持跨页搜索和批量补传。
+- 跳过已经排队、正在上传或不可用的文件，沿用上传并发限制和成功后删除设置。
+
+</details>
 
 <details>
 <summary><b>v2.18.0</b> — OpenList 原生上传、网盘进度与重启恢复</summary>

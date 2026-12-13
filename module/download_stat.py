@@ -348,14 +348,8 @@ def update_completed_upload_state(
         return bool(cursor.rowcount)
 
 
-def query_completed_downloads(
-    q: str = "",
-    upload_state: str = "all",
-    page: int = 1,
-    page_size: int = DEFAULT_PAGE_SIZE,
-) -> dict:
-    """Filter and paginate completed downloads on the server."""
-    size = MAX_PAGE_SIZE if page_size <= 0 else min(int(page_size), MAX_PAGE_SIZE)
+def _completed_filter(q: str, upload_state: str):
+    """The completed list and its bulk action must match the same records."""
     where: List[str] = []
     params: List[Any] = []
 
@@ -381,7 +375,32 @@ def query_completed_downloads(
         )
         params.extend([pat, pat, pat])
 
-    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    where_sql = " WHERE " + " AND ".join(where) if where else ""
+    return where_sql, params
+
+
+def local_upload_candidates(q: str):
+    """Snapshot matching local records before uploads start changing the list."""
+    where_sql, params = _completed_filter(q, "local")
+    with _PROGRESS_LOCK:
+        conn = _get_db()
+        return conn.execute(
+            "SELECT chat_key, message_id, file_name, total_size FROM completed_downloads"
+            + where_sql
+            + " ORDER BY seq DESC",
+            params,
+        ).fetchall()
+
+
+def query_completed_downloads(
+    q: str = "",
+    upload_state: str = "all",
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+) -> dict:
+    """Filter and paginate completed downloads on the server."""
+    size = MAX_PAGE_SIZE if page_size <= 0 else min(int(page_size), MAX_PAGE_SIZE)
+    where_sql, params = _completed_filter(q, upload_state)
 
     with _PROGRESS_LOCK:
         conn = _get_db()
