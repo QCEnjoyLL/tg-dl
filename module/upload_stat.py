@@ -42,6 +42,7 @@ def update(
     percentage: str = "",
     speed: str = "",
     eta: str = "",
+    stage: str = "",
 ) -> None:
     """Record the last rclone stats line for one message."""
     percent = _percent(percentage)
@@ -56,6 +57,7 @@ def update(
         "speed": str(speed or ""),
         "speed_bytes": parse_byte_size(speed),
         "eta": str(eta or ""),
+        "stage": stage,
         "updated_at": time.time(),
     }
     with _LOCK:

@@ -523,7 +523,7 @@
     tr.innerHTML =
       idCell(row) +
       '<td class="cell-name">' +
-      '<div class="name-line"><span class="file-title"></span></div>' +
+      '<div class="name-line"><span class="state-chip is-uploading" hidden></span><span class="file-title"></span></div>' +
       '<div class="progress-inline">' +
       '<div class="bar" aria-hidden="true"><i style="width:0%"></i></div>' +
       '<span class="pct">0%</span>' +
@@ -540,6 +540,9 @@
   }
 
   function updateUploadingRow(tr, row) {
+    const stage = tr.querySelector(".state-chip");
+    stage.hidden = !row.stage;
+    setText(stage, row.stage || "");
     const name = String(row.filename || "");
     if (tr.dataset.filename !== name) {
       tr.dataset.filename = name;
@@ -550,7 +553,7 @@
     }
 
     const sizeStr = String(row.total_size || "");
-    const speedStr = String(row.upload_speed || "");
+    const speedStr = (row.stage === "上传至网盘" && row.upload_speed ? "≈ " : "") + String(row.upload_speed || "");
     const etaStr = String(row.eta || "");
     const pct = pctValue(row.upload_progress);
     const pctStr = pctText(pct);
@@ -1939,6 +1942,9 @@
   }
 
   function applyConfigFilter() {
+    const adapter = el.configForm.elements["upload_drive.upload_adapter"]?.value || "rclone";
+    const remoteDir = el.configForm.elements["upload_drive.remote_dir"];
+    if (remoteDir) remoteDir.placeholder = adapter === "openlist" ? "/115网盘/TG下载" : "115:Telegram";
     const q = configQuery.trim().toLowerCase();
     let visibleCount = 0;
 
@@ -1957,7 +1963,13 @@
 
       $$(".cfg-field", section).forEach((fieldEl) => {
         const textMatch = !q || (fieldEl.dataset.search || "").indexOf(q) !== -1;
-        const show = groupMatch && textMatch;
+        const key = fieldEl.dataset.field;
+        let applicable = true;
+        if (key.startsWith("upload_drive.openlist_")) applicable = adapter === "openlist";
+        if (["upload_drive.rclone_path", "upload_drive.hash_check"].includes(key)) {
+          applicable = adapter === "rclone";
+        }
+        const show = applicable && groupMatch && textMatch;
         fieldEl.hidden = !show;
         if (show) {
           sectionHasVisible = true;
@@ -2342,6 +2354,23 @@
       };
       el.configForm.addEventListener("input", markFormDirty);
       el.configForm.addEventListener("change", markFormDirty);
+      el.configForm.addEventListener("change", (event) => {
+        if (event.target.name !== "upload_drive.upload_adapter") return;
+        const remote = el.configForm.elements["upload_drive.remote_dir"];
+        if (remote && event.target.value === "openlist") {
+          // A WebDAV remote can start below the OpenList root. This is only
+          // an editable suggestion; the user sees the path before saving.
+          const match = remote.value.match(/^[^/:]+:(\/.*)$/);
+          if (match) {
+            remote.dataset.rclone = remote.value;
+            remote.value = match[1];
+          }
+        } else if (remote?.dataset.rclone && event.target.value === "rclone") {
+          remote.value = remote.dataset.rclone;
+          delete remote.dataset.rclone;
+        }
+        applyConfigFilter();
+      });
     }
 
     if (el.configText) {

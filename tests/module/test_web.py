@@ -603,6 +603,63 @@ class WebConfigTestCase(_ConfigFixture):
 
 
 class ConfigFormTestCase(_ConfigFixture):
+    def test_openlist_form_and_yaml_mask_and_restore_token(self):
+        data = self.base_form(
+            **{
+                "upload_drive.enable_upload_file": "on",
+                "upload_drive.upload_adapter": "openlist",
+                "upload_drive.openlist_url": "https://files.example.org",
+                "upload_drive.openlist_token": "private-openlist-value",
+                "upload_drive.remote_dir": "/115网盘/临时目录/TG下载",
+            }
+        )
+        saved = self.client.post("/set_config_form", data=data).get_json()
+        self.assertEqual(saved["code"], "1", saved)
+        self.assertEqual(
+            saved["values"]["upload_drive.openlist_token"], web.CONFIG_MASK
+        )
+        self.assertNotIn("private-openlist-value", str(saved))
+        raw = self.client.get("/get_config").get_json()["text"]
+        self.assertNotIn("private-openlist-value", raw)
+        ok = self.client.post("/set_config", data={"text": raw}).get_json()
+        self.assertEqual(ok["code"], "1", ok)
+        self.assertEqual(
+            self.saved_config()["upload_drive"]["openlist_token"],
+            "private-openlist-value",
+        )
+        data["upload_drive.openlist_token"] = web.CONFIG_MASK
+        data["upload_drive.openlist_url"] = "https://other.invalid"
+        rejected = self.client.post("/set_config_form", data=data).get_json()
+        self.assertIn("upload_drive.openlist_token", rejected["errors"])
+        rejected = self.client.post(
+            "/set_config",
+            data={"text": raw.replace("files.example.org", "other.invalid")},
+        ).get_json()
+        self.assertEqual(rejected["code"], "0")
+        self.assertEqual(
+            self.saved_config()["upload_drive"]["openlist_url"],
+            "https://files.example.org",
+        )
+
+    def test_openlist_masks_inline_yaml_token(self):
+        raw = (
+            "upload_drive: {openlist_token: private-value, upload_adapter: openlist}\n"
+        )
+        self.assertNotIn("private-value", web._mask_config_text(raw))
+
+    def test_openlist_rejects_webdav_and_rclone_paths(self):
+        data = self.base_form(
+            **{
+                "upload_drive.enable_upload_file": "on",
+                "upload_drive.upload_adapter": "openlist",
+                "upload_drive.openlist_url": "http://openlist:5244/dav",
+                "upload_drive.remote_dir": "115-upload:/115网盘/TG下载",
+            }
+        )
+        errors = self.client.post("/set_config_form", data=data).get_json()["errors"]
+        for field in ("openlist_url", "openlist_token", "remote_dir"):
+            self.assertIn("upload_drive." + field, errors)
+
     def base_form(self, **overrides):
         data = {
             "api_id": "12345",

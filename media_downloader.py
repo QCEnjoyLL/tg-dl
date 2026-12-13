@@ -29,6 +29,7 @@ from module.download_stat import (
     mark_download_failed,
     mark_download_retried,
     normalize_chat_id,
+    openlist_tasks,
     remove_download_result,
     update_completed_upload_state,
     update_download_status,
@@ -81,6 +82,7 @@ logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
 
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def _check_download_finish(media_size: int, download_path: str, ui_file_name: str):
@@ -466,7 +468,12 @@ async def save_msg_to_file(
 
 
 async def _run_cloud_upload(
-    node: TaskNode, message_id: int, file_name: str, ui_file_name: str
+    node: TaskNode,
+    message_id: int,
+    file_name: str,
+    ui_file_name: str,
+    *,
+    resume_only=False,
 ) -> None:
     """Upload one finished file in the background and record the outcome.
 
@@ -479,7 +486,11 @@ async def _run_cloud_upload(
     """
     try:
         state = await app.upload_file(
-            file_name, update_cloud_upload_stat, (node, message_id, ui_file_name)
+            file_name,
+            update_cloud_upload_stat,
+            (node, message_id, ui_file_name),
+            task_key=(node.chat_id, message_id),
+            resume_only=resume_only,
         )
         if not state:
             logger.warning(
@@ -1140,6 +1151,23 @@ async def retry_failed_messages(
     return retried, reasons
 
 
+def resume_openlist_uploads():
+    """Reconnect to accepted OpenList tasks without sending the file again."""
+    drive = app.cloud_drive_config
+    if not drive.enable_upload_file or drive.upload_adapter != "openlist":
+        return
+    for row in openlist_tasks():
+        chat_id, mid = normalize_chat_id(row["chat_key"]), row["message_id"]
+        path = row["file_name"]
+        display = f"****{os.path.splitext(path)[-1]}" if app.hide_file_name else path
+        if upload_stat.try_start(chat_id, mid, display, format_byte(row["total_size"])):
+            job = (TaskNode(chat_id), mid, path, display)
+            if not upload_dispatcher.submit(
+                lambda args=job: _run_cloud_upload(*args, resume_only=True)
+            ):
+                upload_stat.remove(chat_id, mid)
+
+
 async def reupload_file(chat_id, message_id: int) -> Tuple[bool, str]:
     """Upload one already-downloaded local file again.
 
@@ -1169,7 +1197,7 @@ async def reupload_file(chat_id, message_id: int) -> Tuple[bool, str]:
     ):
         return False, "该文件正在上传中，请稍候"
 
-    async def on_progress(transferred, total, percentage, speed, eta):
+    async def on_progress(transferred, total, percentage, speed, eta, stage=""):
         upload_stat.update(
             chat_id,
             message_id,
@@ -1179,10 +1207,18 @@ async def reupload_file(chat_id, message_id: int) -> Tuple[bool, str]:
             percentage=percentage,
             speed=speed,
             eta=eta,
+            stage=stage,
         )
 
     try:
-        state = await app.upload_file(file_path, on_progress)
+        if app.cloud_drive_config.upload_adapter == "openlist":
+            state = await upload_dispatcher.run_limited(
+                lambda: app.upload_file(
+                    file_path, on_progress, task_key=(chat_id, message_id)
+                )
+            )
+        else:
+            state = await app.upload_file(file_path, on_progress)
     except Exception as error:  # pylint: disable = W0703
         logger.exception(f"re-upload of {file_path} failed: {error}")
         return False, f"上传失败：{error}"
@@ -1359,6 +1395,7 @@ def main():
         set_max_concurrent_transmissions(client, transmissions)
 
         app.loop.run_until_complete(start_server(client))
+        app.loop.call_soon(resume_openlist_uploads)
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         # Let the Web UI "Failed" tab put messages back into the queue.

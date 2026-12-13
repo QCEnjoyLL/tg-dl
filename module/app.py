@@ -1,7 +1,7 @@
 """Application module"""
 
 import asyncio
-import functools
+import copy
 import io
 import os
 import shutil
@@ -509,6 +509,12 @@ class Application:
 
         if _config.get("upload_drive"):
             upload_drive_config = _config["upload_drive"]
+            self.cloud_drive_config.openlist_url = str(
+                upload_drive_config.get("openlist_url") or ""
+            ).strip()
+            self.cloud_drive_config.openlist_token = str(
+                upload_drive_config.get("openlist_token") or ""
+            ).strip()
             # Membership, not truthiness: `after_upload_file_delete` defaults to
             # True, so `after_upload_file_delete: false` used to be ignored and
             # the local file was deleted anyway. Any explicitly written boolean
@@ -826,6 +832,9 @@ class Application:
         local_file_path: str,
         progress_callback: Callable = None,
         progress_args: tuple = (),
+        *,
+        task_key=None,
+        resume_only=False,
     ) -> Optional[str]:
         """Upload file and report whether it was new or already on the remote.
 
@@ -834,33 +843,15 @@ class Application:
         ``None`` on failure.
         """
 
-        if not self.cloud_drive_config.enable_upload_file:
-            return None
-
-        ret: Optional[str] = None
-        if self.cloud_drive_config.upload_adapter == "rclone":
-            ret = await CloudDrive.rclone_upload_file(
-                self.cloud_drive_config,
-                self.save_path,
-                local_file_path,
-                progress_callback,
-                progress_args,
-            )
-        elif self.cloud_drive_config.upload_adapter == "aligo":
-            # partial(): calling the sync adapter inside run_in_executor's
-            # argument list used to run it on the event loop and then hand the
-            # bool result to the executor as a callable.
-            ret = await self.loop.run_in_executor(
-                self.executor,
-                functools.partial(
-                    CloudDrive.aligo_upload_file,
-                    self.cloud_drive_config,
-                    self.save_path,
-                    local_file_path,
-                ),
-            )
-
-        return ret
+        return await CloudDrive.upload_file(
+            self.cloud_drive_config,
+            self.save_path,
+            local_file_path,
+            progress_callback,
+            progress_args,
+            task_key,
+            resume_only,
+        )
 
     def get_file_save_path(
         self,
@@ -1383,21 +1374,31 @@ class Application:
             restart.append("web_login_secret")
 
         upload_drive = config.get("upload_drive")
+        if upload_drive is None and "upload_drive" in prev_config:
+            self.cloud_drive_config = CloudDriveConfig()
+            applied.append("upload_drive")
         if isinstance(upload_drive, dict):
-            drive = self.cloud_drive_config
+            # Publish the endpoint and its token together. In-flight tasks keep
+            # their original destination and credentials until they finish.
+            drive = copy.copy(self.cloud_drive_config)
             drive_changed = False
+            for key in ("openlist_url", "openlist_token"):
+                new_value = str(upload_drive.get(key) or "").strip()
+                if new_value != getattr(drive, key):
+                    setattr(drive, key, new_value)
+                    drive_changed = True
             if "enable_upload_file" in upload_drive:
                 new_enable = bool(upload_drive["enable_upload_file"])
                 if new_enable != bool(drive.enable_upload_file):
                     drive.enable_upload_file = new_enable
                     drive_changed = True
-            if upload_drive.get("upload_adapter"):
-                new_adapter = upload_drive["upload_adapter"]
+            if upload_drive.get("upload_adapter") or drive.upload_adapter == "openlist":
+                new_adapter = upload_drive.get("upload_adapter") or "rclone"
                 if new_adapter != drive.upload_adapter:
                     drive.upload_adapter = new_adapter
                     drive_changed = True
-            if upload_drive.get("remote_dir"):
-                new_remote = upload_drive["remote_dir"]
+            if "remote_dir" in upload_drive or drive.upload_adapter == "openlist":
+                new_remote = upload_drive.get("remote_dir") or ""
                 if new_remote != drive.remote_dir:
                     drive.remote_dir = new_remote
                     drive_changed = True
@@ -1422,7 +1423,8 @@ class Application:
                     drive.hash_check = new_hash
                     drive_changed = True
             if drive_changed:
-                drive.dir_cache.clear()
+                drive.dir_cache = {}
+                self.cloud_drive_config = drive
                 applied.append("upload_drive")
 
         # Everything below builds a client, a task node or the HTTP listener at

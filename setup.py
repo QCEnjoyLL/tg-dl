@@ -46,6 +46,7 @@ setup(
         "ply==3.11",
         "ruamel.yaml==0.17.21",
         "flask-login==0.6.3",
+        "httpx==0.28.1",
     ],
     classifiers=[
         "Development Status :: 5 - Production/Stable",

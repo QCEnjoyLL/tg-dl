@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS completed_downloads (
 CREATE INDEX IF NOT EXISTS idx_completed_upload_seq
     ON completed_downloads(upload_state, seq DESC);
 
+CREATE TABLE IF NOT EXISTS openlist_tasks (
+    download_seq INTEGER PRIMARY KEY REFERENCES completed_downloads(seq) ON DELETE CASCADE,
+    task_id TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    size INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS failed_downloads (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_key TEXT NOT NULL,
@@ -147,6 +154,7 @@ def _get_db() -> sqlite3.Connection:
             os.makedirs(parent, exist_ok=True)
 
     conn = sqlite3.connect(target, check_same_thread=False)
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.row_factory = sqlite3.Row
     if target != ":memory:":
         try:
@@ -282,6 +290,39 @@ def get_completed_download(chat_id, message_id: int) -> Optional[dict]:
         return _completed_dict(row) if row else None
 
 
+def openlist_tasks(key=None) -> list:
+    """Only accepted tasks need recovery. Never persist the OpenList token."""
+    sql = (
+        "SELECT c.chat_key, c.message_id, c.file_name, c.total_size, t.* "
+        "FROM openlist_tasks t JOIN completed_downloads c ON c.seq=t.download_seq"
+    )
+    if key:
+        sql += " WHERE c.chat_key=? AND c.message_id=?"
+    with _PROGRESS_LOCK:
+        return [
+            dict(row) for row in _get_db().execute(sql, _task_key(*key) if key else ())
+        ]
+
+
+def remember_openlist_task(key, path, task_id, identity, size):
+    with _PROGRESS_LOCK, _get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO openlist_tasks "
+            "SELECT seq, ?, ?, ? FROM completed_downloads "
+            "WHERE chat_key=? AND message_id=? AND file_name=?",
+            (task_id, identity, size, *_task_key(*key), path),
+        )
+
+
+def forget_openlist_task(key, task_id):
+    with _PROGRESS_LOCK, _get_db() as conn:
+        conn.execute(
+            "DELETE FROM openlist_tasks WHERE task_id=? AND download_seq IN "
+            "(SELECT seq FROM completed_downloads WHERE chat_key=? AND message_id=?)",
+            (task_id, *_task_key(*key)),
+        )
+
+
 def update_completed_upload_state(
     chat_id, message_id: int, upload_state: Optional[str]
 ) -> bool:
@@ -297,6 +338,12 @@ def update_completed_upload_state(
             "WHERE chat_key = ? AND message_id = ?",
             (upload_state, 1 if upload_state else 0, chat_text, int(message_id)),
         )
+        if upload_state:
+            conn.execute(
+                "DELETE FROM openlist_tasks WHERE download_seq IN "
+                "(SELECT seq FROM completed_downloads WHERE chat_key=? AND message_id=?)",
+                (chat_text, int(message_id)),
+            )
         conn.commit()
         return bool(cursor.rowcount)
 

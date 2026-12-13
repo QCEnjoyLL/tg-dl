@@ -10,6 +10,7 @@ Secrets are never sent to the browser: :func:`read_values` masks them and
 """
 
 import math
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Tuple
 
 MASK = "********"
@@ -52,7 +53,11 @@ LOG_LEVEL_OPTIONS = [
     ("WARNING", "WARNING"),
     ("ERROR", "ERROR"),
 ]
-UPLOAD_ADAPTER_OPTIONS = [("rclone", "rclone"), ("aligo", "aligo")]
+UPLOAD_ADAPTER_OPTIONS = [
+    ("rclone", "rclone"),
+    ("openlist", "OpenList 原生 API"),
+    ("aligo", "aligo"),
+]
 
 FIELDS: List[Dict[str, Any]] = [
     # ------------------------------------------------------------------ 基础
@@ -302,7 +307,7 @@ FIELDS: List[Dict[str, Any]] = [
         "label": "启用网盘上传",
         "group": "上传到网盘",
         "type": "bool",
-        "hint": "下载完成后通过 rclone / aligo 上传。",
+        "hint": "下载完成后自动上传至所选网盘。",
     },
     {
         "name": "upload_drive.upload_adapter",
@@ -314,13 +319,30 @@ FIELDS: List[Dict[str, Any]] = [
         "default": "rclone",
     },
     {
+        "name": "upload_drive.openlist_url",
+        "path": ["upload_drive", "openlist_url"],
+        "label": "OpenList 地址",
+        "group": "上传到网盘",
+        "type": "text",
+        "placeholder": "http://openlist:5244",
+        "hint": "填写服务地址，支持子路径，无需添加 /dav 或 /api。",
+    },
+    {
+        "name": "upload_drive.openlist_token",
+        "path": ["upload_drive", "openlist_token"],
+        "label": "OpenList Token",
+        "group": "上传到网盘",
+        "type": "password",
+        "hint": "填写有上传和任务查询权限的令牌。更换地址时请重新填写。",
+    },
+    {
         "name": "upload_drive.remote_dir",
         "path": ["upload_drive", "remote_dir"],
         "label": "远端目录",
         "group": "上传到网盘",
         "type": "text",
         "placeholder": "115:Telegram",
-        "hint": "rclone remote 名 + 目录，例如 115:Telegram。",
+        "hint": "OpenList 请核对网页中的完整挂载路径，例如 /115网盘/TG下载。rclone 使用 remote 名和目录，例如 115:Telegram。",
     },
     {
         "name": "upload_drive.rclone_path",
@@ -346,7 +368,7 @@ FIELDS: List[Dict[str, Any]] = [
         "group": "上传到网盘",
         "type": "bool",
         "default": True,
-        "hint": "rclone 返回 0 才删除；失败会保留文件。",
+        "hint": "确认上传成功后才删除。失败或状态不明时保留本地文件。",
     },
     {
         "name": "upload_drive.hash_check",
@@ -744,6 +766,49 @@ def apply_values(config: dict, values: Dict[str, Any]) -> None:
             _set_path(config, field["path"], value)
 
 
+def validate_openlist(drive: dict) -> Dict[str, str]:
+    if (
+        not isinstance(drive, dict)
+        or drive.get("upload_adapter") != "openlist"
+        or not drive.get("enable_upload_file")
+    ):
+        return {}
+    errors = {}
+    url = str(drive.get("openlist_url") or "").strip()
+    token = str(drive.get("openlist_token") or "").strip()
+    remote = str(drive.get("remote_dir") or "")
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or parts.port == 0
+            or parts.query
+            or parts.fragment
+            or "\\" in url
+            or any(c.isspace() for c in url)
+            or parts.path.rstrip("/").endswith(("/dav", "/api"))
+        ):
+            raise ValueError
+    except ValueError:
+        errors["upload_drive.openlist_url"] = (
+            "请填写 OpenList 的 HTTP(S) 服务地址，不含 /dav 或 /api"
+        )
+    if not token or token == MASK or not token.isascii() or not token.isprintable():
+        errors["upload_drive.openlist_token"] = "请填写有效的 OpenList Token"
+    if (
+        not remote.startswith("/")
+        or "\\" in remote
+        or ".." in remote.split("/")
+        or not remote.isprintable()
+    ):
+        errors["upload_drive.remote_dir"] = (
+            "请填写以 / 开头的 OpenList 挂载路径，去掉 rclone 的 remote 名"
+        )
+    return errors
+
+
 def validate(config: dict) -> Dict[str, str]:
     """Final safety checks after applying the form."""
     errors: Dict[str, str] = {}
@@ -754,6 +819,7 @@ def validate(config: dict) -> Dict[str, str]:
     media_types = config.get("media_types")
     if not isinstance(media_types, list) or not media_types:
         errors["media_types"] = "至少选择一项"
+    errors.update(validate_openlist(config.get("upload_drive")))
     return errors
 
 

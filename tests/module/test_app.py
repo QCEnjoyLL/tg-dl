@@ -313,6 +313,31 @@ class UploadDriveBooleanConfigTestCase(unittest.TestCase):
         app.assign_config(config)
         return app
 
+    def test_openlist_reload_keeps_inflight_credentials_together(self):
+        drive = {
+            "upload_adapter": "openlist",
+            "openlist_url": "https://first.example",
+            "openlist_token": "first",
+            "remote_dir": "/115",
+            "enable_upload_file": True,
+        }
+        app = self._app(drive)
+        active = app.cloud_drive_config
+        applied, _ = app.reload_hot_config(
+            {
+                "upload_drive": dict(
+                    drive,
+                    openlist_url="https://second.example",
+                    openlist_token="second",
+                )
+            }
+        )
+        self.assertIn("upload_drive", applied)
+        self.assertEqual(active.openlist_url, "https://first.example")
+        self.assertEqual(active.openlist_token, "first")
+        self.assertEqual(app.cloud_drive_config.openlist_token, "second")
+        self.assertEqual(app.cloud_drive_config.openlist_url, "https://second.example")
+
     def test_after_upload_file_delete_false_is_honoured(self):
         app = self._app({"after_upload_file_delete": False})
         self.assertFalse(app.cloud_drive_config.after_upload_file_delete)

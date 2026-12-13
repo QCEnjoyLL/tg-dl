@@ -54,6 +54,8 @@ class CloudDriveConfig:
         remote_dir: str = "",
         upload_adapter: str = "rclone",
         hash_check: bool = True,
+        openlist_url: str = "",
+        openlist_token: str = "",
     ):
         self.enable_upload_file = enable_upload_file
         self.before_upload_file_zip = before_upload_file_zip
@@ -65,6 +67,8 @@ class CloudDriveConfig:
         #: A name+size match alone can be a different file, and the local copy
         #: is deleted afterwards, so the bytes would be lost.
         self.hash_check = hash_check
+        self.openlist_url = openlist_url
+        self.openlist_token = openlist_token
         self.dir_cache: dict = {}  # for remote mkdir
         self.total_upload_success_file_count = 0
         self.aligo = None
@@ -762,7 +766,13 @@ class CloudDrive:
 
     @staticmethod
     async def upload_file(
-        drive_config: CloudDriveConfig, save_path: str, local_file_path: str
+        drive_config: CloudDriveConfig,
+        save_path: str,
+        local_file_path: str,
+        progress_callback=None,
+        progress_args=(),
+        task_key=None,
+        resume_only=False,
     ) -> Optional[str]:
         """Upload file
 
@@ -786,12 +796,33 @@ class CloudDrive:
         if not drive_config.enable_upload_file:
             return None
 
+        if drive_config.upload_adapter == "openlist":
+            from module.openlist import upload
+
+            return await upload(
+                drive_config,
+                save_path,
+                local_file_path,
+                progress_callback,
+                progress_args,
+                task_key,
+                resume_only,
+            )
+        if resume_only:
+            return None
+
         ret: Optional[str] = None
         if drive_config.upload_adapter == "rclone":
             ret = await CloudDrive.rclone_upload_file(
-                drive_config, save_path, local_file_path
+                drive_config,
+                save_path,
+                local_file_path,
+                progress_callback,
+                progress_args,
             )
         elif drive_config.upload_adapter == "aligo":
-            ret = CloudDrive.aligo_upload_file(drive_config, save_path, local_file_path)
+            ret = await asyncio.to_thread(
+                CloudDrive.aligo_upload_file, drive_config, save_path, local_file_path
+            )
 
         return ret

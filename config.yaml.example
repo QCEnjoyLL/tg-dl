@@ -48,13 +48,17 @@ min_free_space_gb: 2
 upload_drive:
   enable_upload_file: false
   upload_adapter: rclone
+  # OpenList 原生上传可将 upload_adapter 改为 openlist，再填写以下两项。
+  # remote_dir 改用 OpenList 挂载路径，例如 "/115网盘/临时目录/TG下载"。
+  openlist_url: ""
+  openlist_token: ""
   remote_dir: "115:Telegram"
   rclone_path: /app/rclone/rclone
   # 会额外生成 zip，建议关闭
   before_upload_file_zip: false
-  # 上传成功（rclone 返回码 0）后删除本地文件；写 false 就不会删
+  # 仅在确认上传成功后删除本地文件，写 false 会保留原文件
   after_upload_file_delete: true
-  # 远端同名同大小时再比较一次 MD5，内容不同则重新上传（默认开）
+  # 仅 rclone 使用。远端同名同大小时再比较一次 MD5，内容不同则重新上传（默认开）
   # 后端不支持哈希（如部分网盘无 MD5）时会告警并退回只比大小
   # hash_check: true
 

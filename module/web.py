@@ -55,7 +55,13 @@ _yaml = yaml.YAML()
 
 #: Config keys never sent to the browser. They are replaced by ``CONFIG_MASK``
 #: and restored from the file when the form is saved unchanged.
-SECRET_CONFIG_KEYS = ("api_hash", "bot_token", "web_login_secret", "password")
+SECRET_CONFIG_KEYS = (
+    "api_hash",
+    "bot_token",
+    "web_login_secret",
+    "password",
+    "openlist_token",
+)
 CONFIG_MASK = "********"
 _SECRET_LINE = re.compile(
     r"^(\s*)(api_hash|bot_token|web_login_secret|password)(\s*:\s*)(.*?)\s*$"
@@ -546,6 +552,7 @@ def _uploading_rows() -> list:
                 "transferred": value.get("transferred") or "",
                 "upload_progress": float(value.get("progress") or 0),
                 "upload_speed": value.get("speed") or "",
+                "stage": value.get("stage") or "",
                 "eta": value.get("eta") or "",
             }
         )
@@ -899,6 +906,18 @@ def _config_path() -> Optional[str]:
 
 def _mask_config_text(text: str) -> str:
     """Replace secret values so they never leave the server."""
+    # YAML flow mappings and block scalars cannot be masked line by line.
+    if "openlist_token" in text:
+        try:
+            config = yaml.YAML().load(text)
+            drive = config.get("upload_drive") or {}
+            if drive.get("openlist_token") is not None and str(drive["openlist_token"]):
+                drive["openlist_token"] = CONFIG_MASK
+                stream = io.StringIO()
+                yaml.YAML().dump(config, stream)
+                text = stream.getvalue()
+        except Exception:
+            return "# YAML 无法解析，请在本地检查配置文件。"
     lines = []
     for line in text.splitlines():
         match = _SECRET_LINE.match(line)
@@ -1011,8 +1030,17 @@ def set_config_form():
     if errors:
         return jsonify({"code": "0", "errors": errors, "msg": "请检查标红的设置项"})
 
+    old_drive = dict(config.get("upload_drive") or {})
     config_form.apply_values(config, values)
     errors = config_form.validate(config)
+    drive = config.get("upload_drive") or {}
+    if (
+        old_drive.get("openlist_token")
+        and drive.get("openlist_token")
+        and drive.get("openlist_url") != old_drive.get("openlist_url")
+        and request.form.get("upload_drive.openlist_token", CONFIG_MASK) == CONFIG_MASK
+    ):
+        errors["upload_drive.openlist_token"] = "更换 OpenList 地址时请重新填写 Token"
     if errors:
         return jsonify({"code": "0", "errors": errors, "msg": "请检查标红的设置项"})
 
@@ -1075,6 +1103,21 @@ def set_config():
     ]
     if missing:
         return jsonify({"code": "0", "msg": "缺少必填项：" + ", ".join(missing)})
+
+    drive = parsed.get("upload_drive") or {}
+    if not isinstance(drive, dict):
+        return jsonify({"code": "0", "msg": "upload_drive 必须是 YAML 映射"})
+    if drive.get("openlist_token") == CONFIG_MASK:
+        current_drive = _yaml.load(current_text).get("upload_drive") or {}
+        if drive.get("openlist_url") != current_drive.get("openlist_url"):
+            return jsonify({"code": "0", "msg": "更换 OpenList 地址时请重新填写 Token"})
+        drive["openlist_token"] = current_drive.get("openlist_token") or ""
+        stream = io.StringIO()
+        _yaml.dump(parsed, stream)
+        restored_text = stream.getvalue()
+    errors = config_form.validate_openlist(drive)
+    if errors:
+        return jsonify({"code": "0", "msg": next(iter(errors.values()))})
 
     try:
         write_text_atomic(path, restored_text)

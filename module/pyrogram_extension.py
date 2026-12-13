@@ -1467,6 +1467,7 @@ async def update_cloud_upload_stat(
     node: TaskNode,
     message_id: int,
     file_name: str,
+    stage: str = "",
 ):
     """
     Update the cloud upload statistics with the given information.
@@ -1502,6 +1503,7 @@ async def update_cloud_upload_stat(
         percentage=percentage,
         speed=speed,
         eta=eta,
+        stage=stage,
     )
 
 

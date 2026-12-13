@@ -1,9 +1,9 @@
 # tg-dl
 
 > 基于 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) 的修复分支。
-> 保留原项目的全部功能（Telegram bot 指令、Web UI、rclone 上传、受保护内容下载），并持续修复实际使用中的问题。
+> 支持 Telegram bot 指令、Web UI、OpenList 原生上传、rclone 上传和受保护内容下载。
 
-当前版本：**v2.17.1**（版本号规则：MAJOR 表示破坏性改动或核心重写，MINOR 表示新增功能，PATCH 表示修复/打磨）
+当前版本：**v2.18.0**（版本号规则：MAJOR 表示破坏性改动或核心重写，MINOR 表示新增功能，PATCH 表示修复/打磨）
 
 [![Docker](https://github.com/QCEnjoyLL/tg-dl/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/QCEnjoyLL/tg-dl/actions/workflows/docker-publish.yml)
 [![Release](https://img.shields.io/github/v/release/QCEnjoyLL/tg-dl?label=release&color=blue)](https://github.com/QCEnjoyLL/tg-dl/releases/latest)
@@ -139,6 +139,36 @@ Telegram 的 `upload.GetFile` 每次最多返回 1 MiB，Pyrogram 是**一个文
 
 ### 上传到网盘
 
+在 Web 设置的「上传到网盘」中选择上传方式。已有 rclone 配置继续生效。要查看 OpenList 向 115 网盘传输的进度，可选择「OpenList 原生 API」。
+
+#### OpenList 原生上传
+
+1. 填写 **tg-dl 所在环境能访问的 OpenList 地址**。同一 Docker 网络可使用服务名，例如 `http://openlist:5244`。使用反向代理时保留站点子路径，去掉 `/dav` 和 `/api`。跨主机访问建议用 HTTPS。
+2. 填写有目标目录写入权限、可查询自己上传任务的 OpenList Token。设置页回显时会隐藏令牌。修改服务地址时需要重新填写令牌。
+3. 核对 OpenList 网页中显示的完整挂载路径。切换时表单会尝试把 `115-upload:/115网盘/临时目录/TG下载` 改为 `/115网盘/临时目录/TG下载`。如果 WebDAV 的根目录指向子目录，请补齐前缀。
+4. 保存后可在「已完成」中选一个「仅本地」文件点击「上传」。首次验证可关闭「上传成功后删除本地」，核对网盘里的文件后再按需开启。
+
+```yaml
+upload_concurrency: 5
+upload_drive:
+  enable_upload_file: true
+  upload_adapter: openlist
+  openlist_url: "http://openlist:5244"
+  openlist_token: "替换为 OpenList 令牌"
+  remote_dir: "/115网盘/临时目录/TG下载"
+  before_upload_file_zip: false
+  after_upload_file_delete: false
+```
+
+原生方式直接调用 OpenList，不依赖 rclone 或 WebDAV。源码运行请先按 `requirements.txt` 更新依赖。OpenList 需要支持异步上传 `PUT /api/fs/put` 和单任务查询 `POST /api/task/upload/info`，并预留接收文件所需的临时空间。使用反向代理时请检查请求体大小和超时限制。
+
+- **分阶段进度**。先计算 SHA-1 并发送至 OpenList，随后每 2 秒查询一次网盘任务。各阶段独立计数，切换阶段时百分比可能回落。网盘速度和剩余时间根据进度变化估算，分片完成前可能暂时没有读数，秒传可能直接完成。
+- **文件保护**。任务成功且 ID 和大小匹配后才按设置删除本地文件。已有同名文件时不覆盖，只有大小和 SHA-1 均匹配才计为「云端已有」。网盘无法提供哈希时保留本地文件。rclone 的哈希开关不影响此规则。
+- **中断恢复**。任务 ID 写入 `sessions/history.db`（或 `TDL_HISTORY_DB`）。重启 tg-dl 后自动查询已接收的任务。连续查询失败或状态和进度 30 分钟无变化时，保留文件和任务 ID，点「上传」可恢复查询。如果还没拿到 ID、任务已取消或失败，请核对云端后手动补传。清空完成记录也会清除相关任务 ID。
+- **并发**。OpenList 自动上传、手动补传与恢复查询共用 `upload_concurrency`。OpenList 自身的工作线程数也会影响实际并发。
+
+#### rclone 上传
+
 ```yaml
 upload_drive:
   enable_upload_file: true
@@ -175,7 +205,7 @@ upload_drive:
 upload_concurrency: 0
 ```
 
-上传成功后自动删除本地文件；上传失败则保留本地文件，历史记录保持「仅本地」，
+启用「上传成功后删除本地」时，上传成功后自动删除本地文件。上传失败会保留本地文件，历史记录保持「仅本地」，
 可以点「上传」重试。代价是**下载可能跑在上传前面**，所以有一个磁盘闸门：
 
 ```yaml
@@ -297,7 +327,7 @@ web_login_secret: "改成你的密码"
 | `/get_download_list?already_down=false` | GET | 下载中的任务 JSON（含 `paused` 状态）；可加 `page/page_size/q` 分页搜索 |
 | `/get_download_list?already_down=true` | GET | 已完成任务；加 `page/page_size/q/upload_state` 时服务端分页过滤，返回 `{rows,total,all_total,page,pages}` |
 | `/get_failed_list` | GET | 失败任务；同样支持 `page/page_size/q` 服务端分页 |
-| `/get_uploading_list` | GET | 上传中的任务（rclone 进度：`upload_progress/upload_speed/eta`），支持 `page/page_size/q` |
+| `/get_uploading_list` | GET | 上传阶段 `stage`、进度 `upload_progress`、速度 `upload_speed` 和剩余时间 `eta`，支持 `page/page_size/q` |
 | `/get_download_status` | GET | 速度（`download_speed` / `upload_speed`）、运行状态，以及 `downloading/uploading/completed/failed` 四个总数、`upload_enabled` |
 | `/get_latest_version` | GET | 最新 Release 与本机版本对比（`current/latest/newer/url`，读缓存，不阻塞） |
 | `/pause_task?chat_id=&message_id=` | POST | 暂停单条任务 |
@@ -316,6 +346,8 @@ web_login_secret: "改成你的密码"
 > 重试是把消息重新放回下载队列，需要进程仍在运行。配置了 `bot_token` 时进程常驻，可以随时重试；纯一次性下载模式请直接重启程序，会从 `data.yaml` 的 `ids_to_retry` 重新排队。
 
 ### 配置热更新说明
+
+`upload_drive.upload_adapter`、`openlist_url`、`openlist_token` 和 `remote_dir` 保存后对新开始的上传生效。正在上传的文件继续使用原来的地址和凭据。切换方式不会接管已交给 rclone 的任务。
 
 保存配置后，以下项**立即生效**：`media_types`、`file_formats`、`file_path_prefix`、`file_name_prefix`、`file_name_prefix_split`、`hide_file_name`、`enable_download_txt`、`after_upload_telegram_delete`、`drop_no_audio_video`、`log_level`、`date_format`、`max_concurrent_chunks`、`min_free_space_gb`、`upload_concurrency`、`forward_limit`、`language`、广告过滤相关项、`upload_drive.*`、`web_login_secret`。
 
@@ -356,19 +388,19 @@ systemctl stop tg-dl         # 服务里配置 KillSignal=SIGINT
 - 推送到 `master` / `main`、推送 `v*` tag、或在 Actions 页面手动触发时构建
 - 推送前先运行 `compileall` 语法检查和完整 `Tests` 测试套件，通过后才构建并推送到 **GHCR**：`ghcr.io/qcenjoyll/tg-dl`
 - 版本号只有一处来源：`utils/__init__.py` 的 `__version__`。镜像标签、git tag、GitHub Release 全部由它校验并生成，不会互相对不上
-- 推送普通分支时更新 `latest`、分支名和 `sha-xxxxxxx`。推送版本标签（如 `v2.17.1`）时发布 `2.17.1` 和 `2.17` 镜像。
+- 推送默认分支时更新 `latest`、分支名和 `sha-xxxxxxx`。推送版本标签（如 `v2.18.0`）时发布 `2.18.0` 和 `2.18` 镜像。
 - 镜像内注入 `org.opencontainers.image.version` / `.revision`，并在 tag 构建推送后通过 `docker inspect` 校验标签一致
 - 版本镜像推送成功后自动创建同名 **GitHub Release**，正文包含 `CHANGELOG.md` 对应章节和镜像拉取命令。如果该版本已发布，工作流会报错并保留原 Release。
 - Pull Request 只构建不推送，也不会创建 Release
 
 ### 发布新版本
 
-1. 更新 `utils/__init__.py` 里的 `__version__`（如 `2.17.2`）。
-2. 在 `CHANGELOG.md` 顶部添加 `## v2.17.2` 章节，同步更新 README 顶部版本号和折叠区内的版本记录。
+1. 更新 `utils/__init__.py` 里的 `__version__`（如 `2.18.1`）。
+2. 在 `CHANGELOG.md` 顶部添加 `## v2.18.1` 章节，同步更新 README 顶部版本号和折叠区内的版本记录。
 3. 提交后打标签，将分支和标签一起推送到远端。
    ```bash
-   git tag v2.17.2
-   git push origin master v2.17.2
+   git tag v2.18.1
+   git push origin master v2.18.1
    ```
 
 > `v*` tag 必须与 `utils/__init__.py` 中的 `__version__` 完全一致，且同名 Release 不能已存在，否则工作流会直接失败——避免发布说明、镜像标签与实际运行代码对不上。
@@ -513,7 +545,7 @@ v2.8.1 起上传前会先 `rclone lsjson --stat` 检查目标：同名且大小�
 检查日志里是否有 `rclone upload failed, exit code ...`。修复后的逻辑只在返回码为 0 时删除；非 0 会保留文件并打印 rclone 输出尾部，按报错处理即可（常见是 WebDAV 423、磁盘配额、token 过期）。
 
 **Q：「仅本地」是什么意思？怎么补传？**
-「仅本地」= 下载成功但云盘上没有：上传失败，或 `upload_drive.enable_upload_file` 没开。
+「仅本地」表示文件已下载，tg-dl 尚未确认网盘上传成功。可能是未启用上传、上传失败或任务查询中断。
 启用上传后，Web UI「已完成」页签里这类记录会出现「上传」按钮，点一下只重传这一个文件（不会重新下载）；
 本地文件已被删除时会提示「本地文件不存在」。上传进度和速度可以在「上传中」页签查看。
 
@@ -528,7 +560,7 @@ v2.13.0 起存在 `sessions/history.db`（SQLite，可用环境变量 `TDL_HISTO
 「清空失败」；也可以直接停掉容器后删除 `sessions/history.db`。
 
 **Q：支持 115 / OpenList / WebDAV 吗？**
-支持。任何 rclone 能写的后端都可以，包括 WebDAV 挂载的 OpenList、115、阿里云盘等。
+支持。通过 OpenList 挂载 115 时，可使用 [OpenList 原生上传](#openlist-原生上传) 查看网盘阶段的进度。通过 rclone 连接 WebDAV 时，只能看到文件发送到 WebDAV 服务的进度。
 
 ---
 
@@ -571,6 +603,15 @@ v2.13.0 起存在 `sessions/history.db`（SQLite，可用环境变量 `TDL_HISTO
 
 <details>
 <summary><b>查看各版本更新记录</b></summary>
+
+<details>
+<summary><b>v2.18.0</b> — OpenList 原生上传、网盘进度与重启恢复</summary>
+
+- 新增 [OpenList 原生上传](#openlist-原生上传)，可在 Web 设置中切换，原有 rclone 配置继续生效。
+- 分阶段显示进度，估算网盘速度和剩余时间。重启后可继续跟踪已接收的任务。
+- 自动上传和手动补传共用并发上限，结果不明时保留本地文件。
+
+</details>
 
 <details>
 <summary><b>v2.17.1</b> — 修复上传大小异常、重试卡住和压缩覆盖原文件</summary>

@@ -99,17 +99,24 @@ class UploadDispatcher:
         semaphore: Optional[asyncio.Semaphore],
     ) -> None:
         try:
-            if semaphore is None:
-                await factory()
-                return
-            async with semaphore:
-                await factory()
+            await self._limited(factory, semaphore)
         except asyncio.CancelledError:
             raise
         except Exception as error:  # pylint: disable = W0703
             # One failed upload must never take down the dispatcher or the
             # download workers; the file stays on disk for a retry.
             logger.exception(f"background upload failed: {error}")
+
+    @staticmethod
+    async def _limited(factory, semaphore):
+        if semaphore is None:
+            return await factory()
+        async with semaphore:
+            return await factory()
+
+    async def run_limited(self, factory):
+        """Manual OpenList uploads share the background queue's limit."""
+        return await self._limited(factory, self._semaphore(asyncio.get_running_loop()))
 
     async def drain(self, timeout: float = 0.0) -> int:
         """Wait for running uploads; returns how many had to be cancelled.
